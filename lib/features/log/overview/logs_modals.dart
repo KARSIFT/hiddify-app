@@ -10,10 +10,14 @@ import 'package:hiddify/core/logger/ring/log_ring.dart';
 import 'package:hiddify/core/logger/sinks/file_sink.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
+import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
+import 'package:hiddify/core/router/go_router/go_router_notifier.dart';
 import 'package:hiddify/features/log/data/log_data_providers.dart';
 import 'package:hiddify/features/log/data/log_path_resolver.dart';
+import 'package:hiddify/features/log/overview/download_to_phone_dialog.dart';
 import 'package:hiddify/features/log/overview/logs_overview_notifier.dart';
 import 'package:hiddify/features/log/overview/logs_page.dart';
+import 'package:hiddify/features/profile/add/phone_import/phone_import_notifier.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
 import 'package:hiddify/utils/platform_utils.dart';
 import 'package:hiddify/utils/uri_utils.dart';
@@ -28,8 +32,8 @@ final _log = appLogger('LogsShare');
 /// Step one: what to share at all.
 ///
 /// The in-memory history is offered everywhere and can be filtered. A file is
-/// listed only when it exists and has something in it — the app keeps one on
-/// desktop only, and the core writes its own two beside it.
+/// listed only when it exists and has something in it — the app keeps one, and
+/// the core writes its own two beside it.
 class LogsShareModal extends ConsumerWidget {
   const LogsShareModal({super.key});
 
@@ -42,12 +46,10 @@ class LogsShareModal extends ConsumerWidget {
     final crash = paths.coreCrashFile();
 
     final files = <(String, String, File)>[
-      if (PlatformUtils.isDesktop)
-        (t.pages.logs.errorLog, t.pages.logs.errorLogMsg, paths.appFile()),
+      (t.pages.logs.errorLog, t.pages.logs.errorLogMsg, paths.appFile()),
       (t.pages.logs.coreLog, t.pages.logs.coreLogMsg, paths.coreFile()),
       // Absent until the core actually crashes, which is the point of it.
-      if (crash != null)
-        (t.pages.logs.coreCrash, t.pages.logs.coreCrashMsg, crash),
+      if (crash != null) (t.pages.logs.coreCrash, t.pages.logs.coreCrashMsg, crash),
     ].where(_worthOffering).toList();
 
     return SafeArea(
@@ -71,9 +73,20 @@ class LogsShareModal extends ConsumerWidget {
               subtitle: Text(subtitle),
               onTap: () async {
                 Navigator.of(context).pop();
-                await _saveFileAs(file, t: t, notifications: notifications);
+                await saveFileAs(file, t: t, notifications: notifications);
               },
             ),
+          // everything at once, as the crash dialog sends it: reports, logs, goroutines, the app's
+          // state and the config without servers or secrets, sent to the developers or saved
+          ListTile(
+            leading: const Icon(FluentIcons.folder_zip_20_regular),
+            title: Text(t.pages.logs.diagnostics),
+            subtitle: Text(t.pages.logs.diagnosticsMsg),
+            onTap: () async {
+              Navigator.of(context).pop();
+              await ref.read(dialogNotifierProvider.notifier).showReportProblem();
+            },
+          ),
         ],
       ),
     );
@@ -119,11 +132,7 @@ class _LogsRecentModalState extends ConsumerState<LogsRecentModal> {
     final t = ref.watch(translationsProvider).requireValue;
     final paths = ref.watch(logPathResolverProvider);
     final notifications = ref.watch(inAppNotificationControllerProvider);
-    final matches = logRing.view(
-      minLevel: _minLevel,
-      category: _category,
-      text: _text,
-    );
+    final matches = logRing.view(minLevel: _minLevel, category: _category, text: _text);
 
     return SafeArea(
       child: Padding(
@@ -134,10 +143,7 @@ class _LogsRecentModalState extends ConsumerState<LogsRecentModal> {
           children: [
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(
-                t.pages.logs.recentLogs,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
+              child: Text(t.pages.logs.recentLogs, style: Theme.of(context).textTheme.titleMedium),
             ),
             LogFilterBar(
               category: _category,
@@ -150,21 +156,14 @@ class _LogsRecentModalState extends ConsumerState<LogsRecentModal> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    t.pages.logs.linesMatch(count: matches.length),
-                    style: Theme.of(context).textTheme.labelMedium,
-                  ),
+                  Text(t.pages.logs.linesMatch(count: matches.length), style: Theme.of(context).textTheme.labelMedium),
                   const SizedBox(height: 12),
                   Row(
                     children: [
                       FilledButton.icon(
                         onPressed: () async {
                           Navigator.of(context).pop();
-                          await _copyLines(
-                            matches,
-                            t: t,
-                            notifications: notifications,
-                          );
+                          await _copyLines(matches, t: t, notifications: notifications);
                         },
                         icon: const Icon(FluentIcons.copy_20_regular, size: 18),
                         label: Text(t.common.addToClipboard),
@@ -173,17 +172,9 @@ class _LogsRecentModalState extends ConsumerState<LogsRecentModal> {
                       OutlinedButton.icon(
                         onPressed: () async {
                           Navigator.of(context).pop();
-                          await _exportLines(
-                            matches,
-                            t: t,
-                            notifications: notifications,
-                            paths: paths,
-                          );
+                          await _exportLines(matches, t: t, notifications: notifications, paths: paths);
                         },
-                        icon: const Icon(
-                          FluentIcons.arrow_download_20_regular,
-                          size: 18,
-                        ),
+                        icon: const Icon(FluentIcons.arrow_download_20_regular, size: 18),
                         label: Text(t.pages.logs.exportToFile),
                       ),
                     ],
@@ -213,9 +204,7 @@ Future<void> _copyLines(
     notifications.showSuccessToast(t.common.msg.export.clipboard.success);
   } catch (e, stack) {
     _log.error('copying logs failed', e, stack);
-    notifications.showErrorToast(
-      t.common.msg.export.clipboard.contentTooLarge,
-    );
+    notifications.showErrorToast(t.common.msg.export.clipboard.contentTooLarge);
   }
 }
 
@@ -228,34 +217,46 @@ Future<void> _exportLines(
   final target = paths.appExportFile();
 
   await writeLinesToFile(target.path, records.map(formatRecord));
-  await _saveFileAs(target, t: t, notifications: notifications);
+  await saveFileAs(target, t: t, notifications: notifications);
 }
 
-/// Desktop gets a save dialog; a phone gets the share sheet, which is what
-/// "save this somewhere" means there.
-Future<void> _saveFileAs(
+/// Desktop gets a save dialog; a phone gets the share sheet; a TV a QR code (DownloadToPhoneDialog), which is what
+/// "save this somewhere" means there. Whether the file was saved (or shared):
+/// false when the save dialog was closed or the copy failed.
+Future<bool> saveFileAs(
   File file, {
   required Translations t,
   required InAppNotificationController notifications,
 }) async {
+  // a TV has no share sheet to speak of: a phone on the same Wi-Fi downloads it from a QR code
+  if (await isAndroidTelevision()) {
+    final context = rootNavKey.currentContext;
+    if (context == null || !context.mounted) return false;
+    return await Navigator.of(context).push<bool>(
+          DialogRoute(
+            context: context,
+            builder: (_) => DownloadToPhoneDialog(file: file),
+          ),
+        ) ??
+        false;
+  }
   if (!PlatformUtils.isDesktop) {
-    await UriUtils.tryShareOrLaunchFile(Uri.parse(file.path));
-    return;
+    return UriUtils.tryShareOrLaunchFile(Uri.parse(file.path));
   }
 
   // saveFile only asks where to put it. On desktop it writes nothing and
   // ignores `bytes` — on macOS it throws when they are passed — so copying the
   // file over is ours to do. Reporting success without it was a lie.
-  final saveTo = await FilePicker.platform.saveFile(
-    fileName: file.uri.pathSegments.last,
-  );
-  if (saveTo == null) return;
+  final saveTo = await FilePicker.platform.saveFile(fileName: file.uri.pathSegments.last);
+  if (saveTo == null) return false;
 
   try {
     await file.copy(saveTo);
     notifications.showSuccessToast(t.pages.logs.fileSaved);
+    return true;
   } catch (e, stack) {
     _log.error('saving logs to $saveTo failed', e, stack);
     notifications.showErrorToast(t.pages.logs.fileSaveFailed);
+    return false;
   }
 }

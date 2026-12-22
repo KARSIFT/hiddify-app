@@ -12,7 +12,7 @@ on:
         default: ''
   push:
     tags: ['v*-karsift.*']
-    branches: ['codex/subscription-pool-notifications']
+    branches: ['codex/subscription-pool-notifications', 'codex/karsift-5.9.15']
 
 permissions:
   contents: read
@@ -35,6 +35,7 @@ jobs:
       - run: dart run build_runner build --delete-conflicting-outputs
       - run: dart run slang
       - run: flutter test --no-pub
+      - run: flutter test --no-pub --dart-define=karsift=true test/core/model/karsift_update_test.dart
 
   windows:
     needs: test
@@ -51,8 +52,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:RUNNER_TEMP 'hiddify-lib-windows-amd64.tar.gz'
-          Invoke-WebRequest 'https://github.com/hiddify/hiddify-core/releases/download/v5.0.3/hiddify-lib-windows-amd64.tar.gz' -OutFile $archive
-          $expected = '645ef71fb7e6e51cdd8b29b43c9ddea241b2324dcf441df7210d3332e39f2443'
+          Invoke-WebRequest 'https://github.com/hiddify/hiddify-core/releases/download/v5.9.15/hiddify-lib-windows-amd64.tar.gz' -OutFile $archive
+          $expected = '96736e5c2cdc5c5ad74a0fc57927f5f3461c6b80cf7941527f8a2a6a763fd3e3'
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
             throw 'Native core changed; review and update the pinned digest before rebuilding.'
           }
@@ -63,13 +64,13 @@ jobs:
       - run: dart run build_runner build --delete-conflicting-outputs
       - run: dart run slang
       - name: Build portable Windows x64
-        run: flutter build windows --release --target lib/main_prod.dart --dart-define=portable=true
+        run: flutter build windows --release --target lib/main_prod.dart --dart-define=karsift=true --dart-define=portable=true
       - name: Package and checksum
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $bundle = 'build/windows/x64/runner/Release'
-          foreach ($name in 'Hiddify.exe', 'HiddifyCli.exe', 'hiddify-core.dll', 'libcronet.dll', 'flutter_windows.dll') {
+          foreach ($name in 'Hiddify.exe', 'HiddifyCore.exe', 'HiddifyCoreEngine.exe', 'HiddifyAdmin.exe', 'hiddify-core.dll', 'libcronet.dll', 'flutter_windows.dll') {
             if (-not (Test-Path (Join-Path $bundle $name))) { throw "Missing runtime file: $name" }
           }
           $version = (Select-String '^version: (.+)$' pubspec.yaml).Matches[0].Groups[1].Value.Split('+')[0]
@@ -78,7 +79,7 @@ jobs:
           Compress-Archive -Path "$bundle/*" -DestinationPath "out/$zip"
           $hash = (Get-FileHash "out/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content out/SHA256SUMS-Windows.txt -Encoding ascii
-          "Native core SHA256: 645ef71fb7e6e51cdd8b29b43c9ddea241b2324dcf441df7210d3332e39f2443`nSource commit: $env:GITHUB_SHA" | Set-Content out/BUILD-INFO-Windows.txt
+          "Native core SHA256: 96736e5c2cdc5c5ad74a0fc57927f5f3461c6b80cf7941527f8a2a6a763fd3e3`nSource commit: $env:GITHUB_SHA" | Set-Content out/BUILD-INFO-Windows.txt
       - name: Build Windows installer
         shell: pwsh
         run: |
@@ -119,8 +120,8 @@ jobs:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358'
       - name: Download verified Android core
         run: |
-          curl --fail --location --retry 3 https://github.com/hiddify/hiddify-core/releases/download/v5.0.3/hiddify-lib-android.tar.gz -o "$RUNNER_TEMP/android-core.tar.gz"
-          echo "2a18ad4d9781e61901d5fb1c1edca28b8abadb9b36184055fed37091f97bc769  $RUNNER_TEMP/android-core.tar.gz" | sha256sum --check
+          curl --fail --location --retry 3 https://github.com/hiddify/hiddify-core/releases/download/v5.9.15/hiddify-lib-android.tar.gz -o "$RUNNER_TEMP/android-core.tar.gz"
+          echo "f63b14e4ef2b88bdf893f25c42169c09074e38db03a8f26b64961406a8d22d5d  $RUNNER_TEMP/android-core.tar.gz" | sha256sum --check
           mkdir -p android/app/libs
           tar -xzf "$RUNNER_TEMP/android-core.tar.gz" -C android/app/libs
       - name: Prepare persistent release signing key
@@ -142,19 +143,21 @@ jobs:
       - run: dart run build_runner build --delete-conflicting-outputs
       - run: dart run slang
       - name: Build signed Android APKs
-        run: flutter build apk --release --target lib/main_prod.dart --target-platform android-arm,android-arm64,android-x64
+        run: flutter build apk --release --target lib/main_prod.dart --dart-define=karsift=true --target-platform android-arm,android-arm64,android-x64
       - name: Verify signature and package
         run: |
           version=$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)
           mkdir out
           apk=build/app/outputs/flutter-apk/app-release.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk" > out/ANDROID-SIGNATURE.txt
+          # Updates install only over the same signer: stop if the key ever differs from earlier releases.
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 115dc2d472c25ac9225c3501a33f9cf7266c33f2ee7c6a55a9526afe3062d45a' out/ANDROID-SIGNATURE.txt
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
           grep "package: name='com.karsift.hiddify'" "$RUNNER_TEMP/apk-badging.txt"
           cp "$apk" "out/Hiddify-Karsift-$version-Android-universal.apk"
           cd out
           sha256sum *.apk > SHA256SUMS-Android.txt
-          printf 'Source commit: %s\nNative core SHA256: 2a18ad4d9781e61901d5fb1c1edca28b8abadb9b36184055fed37091f97bc769\n' "$GITHUB_SHA" > BUILD-INFO-Android.txt
+          printf 'Source commit: %s\nNative core SHA256: f63b14e4ef2b88bdf893f25c42169c09074e38db03a8f26b64961406a8d22d5d\n' "$GITHUB_SHA" > BUILD-INFO-Android.txt
       - uses: actions/upload-artifact@v6
         with:
           name: android-installable
@@ -163,7 +166,7 @@ jobs:
 
   apple:
     needs: test
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -180,26 +183,42 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           if [ "$PLATFORM" = macos ]; then
-            digest=6d28855732f8a2d8f1f65193204c632b9cfe38aaa2bbc6951d5bddfea5d0e06a
+            digest=ef8419cd79ddfcc940883677b9e15e73c019b599c8fb7b5aeb7cdf8e333d0437
             destination=hiddify-core/bin
           else
-            digest=fb3d24c7c7310ceeff08280b44d6ae5ae66c1185093297854f0361cb16e927cf
+            digest=311066416776965c0e742f7036ad6b073e8d748cf7ed10c865262d7e503b2a7d
             destination=ios/Frameworks
           fi
           archive="$RUNNER_TEMP/apple-core.tar.gz"
-          curl --fail --location --retry 3 "https://github.com/hiddify/hiddify-core/releases/download/v5.0.3/hiddify-lib-$PLATFORM.tar.gz" -o "$archive"
+          curl --fail --location --retry 3 "https://github.com/hiddify/hiddify-core/releases/download/v5.9.15/hiddify-lib-$PLATFORM.tar.gz" -o "$archive"
           echo "$digest  $archive" | shasum -a 256 --check
           mkdir -p "$destination"
           tar -xzf "$archive" -C "$destination"
+      # Same layout as `make macos-libs`: the tunnel framework goes to macos/Frameworks, and the core
+      # helper is compiled from the launcher source of the pinned hiddify-core commit.
+      - name: Prepare macOS tunnel framework and core launcher
+        if: matrix.platform == 'macos'
+        run: |
+          test -d hiddify-core/bin/HiddifyTunnelCore.xcframework
+          mkdir -p macos/Frameworks hiddify-core/cmd/launcher
+          rm -rf macos/Frameworks/HiddifyTunnelCore.xcframework
+          mv hiddify-core/bin/HiddifyTunnelCore.xcframework macos/Frameworks/
+          touch macos/Frameworks/HiddifyTunnelCore.xcframework/.downloaded
+          launcher=hiddify-core/cmd/launcher/main.c
+          core_commit=$(git rev-parse HEAD:hiddify-core)
+          curl --fail --location --retry 3 "https://raw.githubusercontent.com/hiddify/hiddify-core/$core_commit/cmd/launcher/main.c" -o "$launcher"
+          echo "2e2a46bfa1d48d8bb303ffdebdb381c5eec2c14a5c15ecd1cf2696e598ae6a46  $launcher" | shasum -a 256 --check
       - run: flutter pub get
       - run: dart run build_runner build --delete-conflicting-outputs
       - run: dart run slang
       - name: Build macOS application
         if: matrix.platform == 'macos'
-        run: flutter build macos --release --target lib/main_prod.dart
+        env:
+          XCODE_XCCONFIG_FILE: ${{ github.workspace }}/macos/Runner/Configs/Unsigned.xcconfig
+        run: flutter build macos --release --target lib/main_prod.dart --dart-define=karsift=true
       - name: Build iOS application for later signing
         if: matrix.platform == 'ios'
-        run: flutter build ios --release --no-codesign --target lib/main_prod.dart --verbose
+        run: flutter build ios --release --no-codesign --target lib/main_prod.dart --dart-define=karsift=true --verbose
       - name: Package Apple build
         env:
           PLATFORM: ${{ matrix.platform }}

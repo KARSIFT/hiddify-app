@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -5,6 +7,9 @@ import 'package:gap/gap.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/constants.dart';
+import 'package:hiddify/features/profile/add/phone_import/phone_import_notifier.dart';
+import 'package:hiddify/features/profile/add/phone_import/phone_import_panel.dart';
+import 'package:hiddify/features/profile/add/phone_import/phone_import_server.dart';
 import 'package:hiddify/features/profile/add/widgets/free_btns.dart';
 import 'package:hiddify/features/profile/add/widgets/widgets.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
@@ -22,6 +27,16 @@ class AddProfileModal extends HookConsumerWidget {
     final isLoading = ref.watch(addProfileNotifierProvider).isLoading;
     final currentWidget = ref.watch(addProfilePageNotifierProvider);
     ref.listen(freeSwitchNotifierProvider, (_, _) {});
+    // On Android TV the sheet serves the page a phone sends a link to, while it is open; each
+    // link waits for the user to import it here.
+    if (ref.watch(isAndroidTvProvider).valueOrNull ?? false) {
+      ref.listen(phoneImportProvider, (previous, next) {
+        final seen = previous?.valueOrNull?.entries ?? const [];
+        for (final entry in next.valueOrNull?.entries ?? const <PhoneEntry>[]) {
+          if (!seen.contains(entry)) _reviewPhoneEntry(context, ref, entry);
+        }
+      });
+    }
     ref.listen(addProfileNotifierProvider, (previous, next) {
       if (next case AsyncData(value: final _?)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -46,6 +61,36 @@ class AddProfileModal extends HookConsumerWidget {
             },
     );
   }
+
+  Future<void> _reviewPhoneEntry(BuildContext context, WidgetRef ref, PhoneEntry entry) async {
+    final import = await showDialog<bool>(
+      context: context,
+      builder: (_) => PhoneEntryDialog(entry: entry),
+    );
+    if (!context.mounted) return;
+    ref.read(phoneImportProvider.notifier).handled(entry);
+    if (import ?? false) await ref.read(addProfileNotifierProvider.notifier).addClipboard(entry.text);
+  }
+}
+
+/// The add profile sheet's sizes as fractions of [height]. [initial], [min]
+/// and [fullHeight] are in pixels, [max] is already a fraction.
+///
+/// On a low screen (a TV in landscape) the buttons alone can be taller than
+/// 85% of it, or than all of it, while DraggableScrollableSheet asserts
+/// min <= initial <= max <= 1. So the sheet may grow as far as the buttons
+/// need, and the other two sizes are kept inside that.
+@visibleForTesting
+({double initial, double min, double max}) addProfileSheetSizes({
+  required double initial,
+  required double min,
+  required double max,
+  required double fullHeight,
+  required double height,
+}) {
+  final maxSize = math.min(1.0, math.max(max, fullHeight / height));
+  final initialSize = math.min(initial / height, maxSize);
+  return (initial: initialSize, min: math.min(min / height, initialSize), max: maxSize);
 }
 
 class AddProfileOptions extends HookConsumerWidget {
@@ -54,13 +99,23 @@ class AddProfileOptions extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     // final isLoadingProfile = ref.watch(addProfileNotifierProvider).isLoading;
     final freeSwitch = ref.watch(freeSwitchNotifierProvider);
+    final isTv = ref.watch(isAndroidTvProvider).valueOrNull ?? false;
+    // a TV has no camera to scan with, so it has the desktop's three buttons
+    final threeButtons = PlatformUtils.isDesktop || isTv;
+    // A TV screen in landscape has room for the buttons and one panel below them: with the phone
+    // panel too, the free list got no height at all. So the free list takes the phone panel's
+    // place while it is on; the sheet keeps serving the phone page meanwhile.
+    final showPhonePanel = isTv && !freeSwitch;
     final isDesktop = PlatformUtils.isDesktop;
-    final gapCount = isDesktop ? AddProfileModalConst.fixBtnsGapCountDesktop : AddProfileModalConst.fixBtnsGapCount;
-    final itemCount = isDesktop ? AddProfileModalConst.fixBtnsItemCountDesktop : AddProfileModalConst.fixBtnsItemCount;
+    final gapCount = threeButtons ? AddProfileModalConst.fixBtnsGapCountDesktop : AddProfileModalConst.fixBtnsGapCount;
+    final itemCount = threeButtons
+        ? AddProfileModalConst.fixBtnsItemCountDesktop
+        : AddProfileModalConst.fixBtnsItemCount;
     return LayoutBuilder(
       builder: (context, constraints) {
         final fixBtnsHeight = (constraints.maxWidth - AddProfileModalConst.fixBtnsGap * gapCount) / itemCount;
-        final fullHeight = fixBtnsHeight + AddProfileModalConst.navBarHeight + 32;
+        final phoneHeight = showPhonePanel ? PhoneImportPanel.heightOf(context) + AddProfileModalConst.fixBtnsGap : 0;
+        final fullHeight = fixBtnsHeight + phoneHeight + AddProfileModalConst.navBarHeight + 32;
         final initial = !freeSwitch ? fullHeight : fullHeight + 180;
         var min = !freeSwitch ? fullHeight : fullHeight + 100;
         var max = !freeSwitch ? fullHeight / constraints.maxHeight : 0.85;
@@ -68,15 +123,23 @@ class AddProfileOptions extends HookConsumerWidget {
           min = initial;
           max = initial / constraints.maxHeight;
         }
+        final sizes = addProfileSheetSizes(
+          initial: initial,
+          min: min,
+          max: max,
+          fullHeight: fullHeight,
+          height: constraints.maxHeight,
+        );
         return DraggableScrollableSheet(
-          initialChildSize: initial / constraints.maxHeight,
-          minChildSize: min / constraints.maxHeight,
-          maxChildSize: max,
+          initialChildSize: sizes.initial,
+          minChildSize: sizes.min,
+          maxChildSize: sizes.max,
           expand: false,
           builder: (context, scrollController) => Column(
             children: [
               const Gap(AddProfileModalConst.fixBtnsGap),
-              FixBtns(height: fixBtnsHeight),
+              FixBtns(height: fixBtnsHeight, canScan: !isTv),
+              if (showPhonePanel) ...[const Gap(AddProfileModalConst.fixBtnsGap), const PhoneImportPanel()],
               if (freeSwitch) Expanded(child: FreeBtns(scrollController: scrollController)) else const Spacer(),
               const NavBar(),
             ],

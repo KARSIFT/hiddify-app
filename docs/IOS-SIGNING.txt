@@ -6,9 +6,9 @@ It includes the app and its HiddifyPacketTunnel VPN extension.
 When an Apple Developer membership and signing identities are available:
 1. Register com.karsift.hiddify and com.karsift.hiddify.HiddifyPacketTunnel.
 2. Register the shared app group group.com.karsift.hiddify for both targets.
-3. Enable the Network Extensions / packet-tunnel capability and generate
-   matching provisioning profiles for the app and extension. Match every
-   entitlement to the capabilities permitted by the signing profiles.
+3. Enable Network Extensions (Packet Tunnel) and Personal VPN for both
+   the app and the extension. Generate a provisioning profile for each
+   target that covers all its entitlements.
 4. Open ios/Runner.xcworkspace in Xcode, select your development team for
    both targets and archive the same source revision shown in BUILD-INFO-iOS.txt.
 5. Export with your chosen distribution method and its provisioning profiles.

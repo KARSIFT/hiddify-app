@@ -1,553 +1,289 @@
+# Tests the app, builds it for every platform and, with `upload-artifact`, publishes the builds.
+# Called by ci.yml (manual run, publishes the `draft` release) and release.yml (version tag).
+#
+#             ┌─ test ─────────────────────────┐
+#             ├─ android  (build-android.yml)  │
+#   codegen ──┼─ linux    (build-linux.yml)    ├─► release ──► draft ──► virustotal-draft
+#             ├─ windows  (build-windows.yml)  │      ├─► google-play
+#             ├─ macos    (build-macos.yml)    │      └─► virustotal-release
+#             └─ ios      (build-ios.yml) ─────┴─► testflight (testflight.yml), prune-caches
+#                 (every publishing job waits for the tests and all five builds)
+#
+# - `codegen` runs build_runner and slang once; the tests and every build take its output (the
+#   `generated-code` artifact) instead of generating the code again.
+# - The builds run next to the tests. Nothing is published before the tests and every build
+#   are done, and nothing at all unless the tests pass.
+# - `release` (version tags only) publishes the GitHub release of the tag. It needs the iOS
+#   build; a failed build of another platform is left out of the release (those jobs have
+#   `continue-on-error`).
+# - `draft` always follows: it moves the `draft` tag and release to this commit, with
+#   whatever was built.
+#
+# Shared steps are in .github/actions: setup-flutter (Flutter SDK and version, make
+# install-deps and prepare), apple-signing, publish-release, next-build-number and set-build-number.
 name: Build
+
 on:
   workflow_call:
     inputs:
       upload-artifact:
+        description: Sign the builds and publish them. Off, the run only checks that every platform builds.
         type: boolean
         default: true
       tag-name:
+        description: The version tag to release, or `draft` for the draft release only.
         type: string
-        default: "draft"
+        default: draft
       channel:
+        description: dev or prod (the Makefile's CHANNEL - which core and which main file).
         type: string
-        default: "dev"
-
-env:
-  IS_GITHUB_ACTIONS: 1
-  CHANNEL: "${{ inputs.channel }}"
-  FLUTTER_VERSION: '3.38.5'
-  NDK_VERSION: r28c
-  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact }}"
-  TAG_NAME: "${{ inputs.tag-name }}"
-  TARGET_NAME_gz: "Hiddify-Linux-x64-AppImage.tar"
-  TARGET_NAME_AppImage: "Hiddify-Linux-x64-AppImage"
-  TARGET_NAME_deb: "Hiddify-Debian-x64"
-  # TARGET_NAME_rpm: "Hiddify-rpm-x64"
-  TARGET_NAME_apk: "Hiddify-Android"
-  TARGET_NAME_aab: "Hiddify-Android"
-  TARGET_NAME_exe: "Hiddify-Windows-Setup-x64"
-  TARGET_NAME_msix: "Hiddify-Windows-x64"
-  TARGET_NAME_zip: "Hiddify-Windows-Portable-x64"
-  TARGET_NAME_dmg: "Hiddify-MacOS"
-  TARGET_NAME_pkg: "Hiddify-MacOS-Installer"
-  TARGET_NAME_ipa: "Hiddify-iOS"
-  
+        default: dev
 
 jobs:
-  test:
-    outputs:
-      draftBuildCode: ${{ steps.draftBuildCode.outputs.datetime }}
+  # The generated Dart code (*.g.dart, *.freezed.dart, ..., the translations) is the same on every
+  # platform, so it is made once here. The jobs below get it through setup-flutter.
+  codegen:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      build-number: ${{ steps.build-number.outputs.build }}
     steps:
       - uses: actions/checkout@v6
-      - uses: subosito/flutter-action@v2.21.0 #issue with 2.13
+
+      # One build number for the store builds of this run (Android, iOS, macOS), found here once
+      # so the platforms cannot disagree: one more than the highest number a store took.
+      - name: Find the next build number
+        id: build-number
+        if: inputs.upload-artifact
+        uses: ./.github/actions/next-build-number
+
+      - name: Validate the iOS release configuration
+        run: python3 .github/scripts/validate_ios_release_config.py
+
+      - uses: ./.github/actions/setup-flutter
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: 'stable'
-          cache: true
-          
-      - name: Prepare
-        run: make linux-amd64-prepare
+          platform: common
+          install-deps: false
+
+      # Everything the generators wrote: the files under lib/ and test/ that git does not track.
+      - name: Pack the generated code
+        run: |
+          set -euo pipefail
+          git ls-files --others -- lib test > "$RUNNER_TEMP/generated-files.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/generated-files.txt") generated files"
+          test -s "$RUNNER_TEMP/generated-files.txt"
+          tar -czf generated-code.tar.gz -T "$RUNNER_TEMP/generated-files.txt"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: generated-code
+          path: generated-code.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  test:
+    needs: codegen
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CHANNEL: ${{ inputs.channel }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-flutter
+        with:
+          platform: linux-amd64
+          install-deps: false
+          generated-code: true
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
       - name: Test
         run: flutter test
 
-      - name: make draftBuildCode
-        id: draftBuildCode
-        run: echo "::set-output name=datetime::$(date +'%d.%H.%M')"
+  # ---- Builds ----
 
+  android:
+    needs: codegen
+    uses: ./.github/workflows/build-android.yml
+    secrets: inherit
+    permissions:
+      contents: read
+    # The same inputs for every platform (`*build-inputs` below).
+    with: &build-inputs
+      release: ${{ inputs.upload-artifact }}
+      channel: ${{ inputs.channel }}
+      # Debug symbols of the versions users get, not of drafts.
+      upload-symbols: ${{ inputs.tag-name != 'draft' }}
+      build-number: ${{ needs.codegen.outputs.build-number }}
 
-  build:
-    needs: test
-    permissions: write-all
-    continue-on-error: true
+  linux:
+    needs: codegen
+    uses: ./.github/workflows/build-linux.yml
+    secrets: inherit
+    permissions:
+      contents: read
+    with: *build-inputs
 
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: android-apk
-            os: ubuntu-latest
-            targets: apk
+  windows:
+    needs: codegen
+    uses: ./.github/workflows/build-windows.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      # Azure Artifact Signing (OIDC) and the build provenance attestation
+      id-token: write
+      attestations: write
+    with: *build-inputs
 
-          # - platform: android-aab
-          #   os: ubuntu-latest
-          #   targets: aab
+  macos:
+    needs: codegen
+    uses: ./.github/workflows/build-macos.yml
+    secrets: inherit
+    permissions:
+      contents: read
+    with: *build-inputs
 
-          - platform: windows
-            os: windows-latest
-            aarch: amd64
-            targets: exe,msix,zip
+  ios:
+    needs: codegen
+    uses: ./.github/workflows/build-ios.yml
+    secrets: inherit
+    permissions:
+      contents: read
+    with: *build-inputs
 
-          - platform: linux
-            os: ubuntu-22.04
-            aarch: amd64
-            targets: deb,gz,AppImage
+  # ---- Publishing ----
 
-          # - platform: linux-amd64
-          #   os: ubuntu-22.04
-          #   aarch: amd64
-          #   targets: deb,gz
-
-          # - platform: linux-arm64
-          #   os: ubuntu-24.04-arm
-          #   aarch: arm64
-          #   targets: deb,gz
-
-          # - platform: linux-amd64-musl
-          #   os: ubuntu-22.04
-          #   aarch: amd64
-          #   targets: deb,gz
-
-          # - platform: linux-arm64-musl
-          #   os: ubuntu-24.04-arm
-          #   aarch: arm64
-          #   targets: deb,gz
-            
-          - platform: macos
-            os: macos-15
-            aarch: universal
-            targets: dmg,pkg
-            
-          # - platform: ios
-          #   os: macos-15
-          #   aarch: universal
-          #   filename: hiddify-ios
-          #   targets: ipa
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: checkout
-        uses: actions/checkout@v6
-
-      - name: Import Apple Codesign Certificates
-        if: ${{ inputs.upload-artifact && startsWith(matrix.os,'macos') }}
-        uses: apple-actions/import-codesign-certs@v6
-        with: 
-            p12-file-base64: "${{ secrets.APPLE_CERTIFICATE_P12 }}"
-            p12-password: "${{ secrets.APPLE_CERTIFICATE_P12_PASSWORD }}"
-
-      - name: Import Apple Mobile Provisioning Profile
-        if: ${{ inputs.upload-artifact && startsWith(matrix.os,'macos') }}
-        run: |
-           mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-           echo "${{secrets.APPLE_MOBILE_PROVISIONING_PROFILES_TARGZ_BASE64}}"|base64 --decode | tar xz -C ~/Library/MobileDevice/Provisioning\ Profiles
-           ls ~/Library/MobileDevice/Provisioning\ Profiles
-           security unlock-keychain -p "" signing_temp.keychain
-           security find-identity -v -p codesigning
-        #   ls ~/Library/MobileDevice/Provisioning\ Profiles
-        #   echo "${{secrets.NEW_APPLE_MOBILE_PROVISIONING_PROFILES_TARXZ_BASE64}}"|base64 --decode | tar xJ -C ~/Library/MobileDevice/Provisioning\ Profiles
-        #   # echo "${{secrets.NEW_APPLE_MOBILE_PROVISIONING_PROFILES_TARGZ_BASE64_2}}"|base64 --decode | tar xz -C ~/Library/MobileDevice/Provisioning\ Profiles
-          
-
-
-      # - name: Setup Flutter for arm64
-      #   if: ${{ startsWith(matrix.platform,'linux-arm64') }}
-      #   uses: hurelhuyag/flutter-arm64-action@HEAD
-      #   with:
-      #     channel: 'stable'
-      #     flutter-version: ${{ env.FLUTTER_VERSION }}
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2.21.0 #issue with 2.13
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          # flutter-version-file: pubspec.yaml
-          channel: 'stable'
-          cache: true
-
-      - name: Clean up disk space
-        if: startsWith(matrix.platform,'android')
-        run: |
-          df -h
-          sudo rm -rf /usr/share/dotnet
-          df -h
-          sudo rm -rf /opt/ghc
-          df -h
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          df -h
-          rm -rf ~/.gradle/caches
-          df -h
-          sudo apt-get autoremove -y
-          df -h
-          sudo apt-get clean 
-          df -h
-          tree
-      
-      - name: Setup Java
-        if: startsWith(matrix.platform,'android')
-        uses: actions/setup-java@v5
-        with:
-          distribution: 'zulu'
-          java-version: 17
-      # - name: Setup NDK
-      #   if: startsWith(matrix.platform,'android')
-      #   uses: nttld/setup-ndk@v1
-      #   id: setup-ndk
-      #   with:
-      #     ndk-version: ${{ env.NDK_VERSION }}
-      #     add-to-path: true
-      #     link-to-sdk: true
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-        if: startsWith(matrix.platform,'android')
-        with:
-          # default also installs the legacy 'tools' package, which no longer exists
-          packages: platform-tools
-      # - name: Cache Android SDK
-      #   uses: actions/cache@v5
-      #   if: startsWith(matrix.platform,'android')
-      #   with:
-      #     path: |
-      #       /usr/local/lib/android/sdk
-      #     key: android-sdk-${{ runner.os }}-${{ env.NDK_VERSION }}
-      #     restore-keys: |
-      #       android-sdk-${{ runner.os }}-      
-      - name: Cache Gradle
-        uses: actions/cache@v5
-        if: startsWith(matrix.platform,'android')
-
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-${{ runner.os }}-
-                  
-      - name: Setup dependencies
-        run: |
-          make ${{ matrix.platform }}-install-deps  
-          echo "$HOME/.pub-cache/bin" >> $GITHUB_PATH
-
-      - name: Setup Android Signing Properties
-        if: ${{ inputs.upload-artifact && startsWith(matrix.platform,'android') }}
-        run: |
-          echo "${{ secrets.ANDROID_SIGNING_KEY }}" | base64 --decode > android/key.jks
-          echo "storeFile=$(pwd)/android/key.jks" > android/key.properties
-          echo "storePassword=${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}" >> android/key.properties
-          echo "keyPassword=${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}" >> android/key.properties
-          echo "keyAlias=${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}" >> android/key.properties
-
-      - name: Setup Windows Signing Properties
-        if: ${{ inputs.upload-artifact && startsWith(matrix.platform,'windows') }}
-        run: |
-            [IO.File]::WriteAllBytes("windows\sign.pfx", [Convert]::FromBase64String("${{ secrets.WINDOWS_SIGNING_KEY }}"))
-            (Get-Content "windows\packaging\msix\make_config.yaml") -replace '^certificate_password:.*$', 'certificate_password: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}' | Set-Content "windows\packaging\msix\make_config.yaml"
-            # Fail early with a readable reason instead of SignTool's "No certificates were found"
-            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2("windows\sign.pfx", "${{ secrets.WINDOWS_SIGNING_PASSWORD }}")
-            Write-Host "Signing cert: $($cert.Subject) thumbprint=$($cert.Thumbprint) valid $($cert.NotBefore) -> $($cert.NotAfter)"
-            if (-not $cert.HasPrivateKey) { throw "WINDOWS_SIGNING_KEY has no private key" }
-            if ($cert.NotAfter -lt (Get-Date)) { throw "Windows signing certificate expired on $($cert.NotAfter); update WINDOWS_SIGNING_KEY / WINDOWS_SIGNING_PASSWORD / WINDOWS_SIGNING_SHA1" }
-            if ("${{ secrets.WINDOWS_SIGNING_SHA1 }}" -and $cert.Thumbprint -ne "${{ secrets.WINDOWS_SIGNING_SHA1 }}".ToUpper()) { Write-Warning "WINDOWS_SIGNING_SHA1 does not match the certificate thumbprint" }
-
-      # - name: Temporary disable Permission Handler for windows due to its issue in permission
-      #   if: ${{ startsWith(matrix.platform,'windows') }}
-      #   run: |
-      #     (Get-Content -Path "pubspec.yaml") -notmatch "permission_handler" | Set-Content -Path "pubspec.yaml"
-      #     (Get-Content -Path "lib\features\profile\add\add_profile_modal.dart") -notmatch "qr_code_scanner_screen" | Set-Content -Path "lib\features\profile\add\add_profile_modal.dart"
-      #     (Get-Content -Path lib\features\profile\add\add_profile_modal.dart) -replace 'await QRCodeScannerScreen\(\).open\(context\);', 'null;' | Set-Content -Path lib\features\profile\add\add_profile_modal.dart
-      #     Remove-Item -Path "lib\features\common\qr_code_scanner_screen.dart"
-
-
-
-
-      - name: Prepare for ${{ matrix.platform }}
-        run: |
-          make ${{ matrix.platform }}-prepare
-
-
-      - name: Build ${{ matrix.platform }}
-        env:
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-        run: |
-          make ${{ matrix.platform }}-release
-
-      - name: Code Sign
-        if: ${{ inputs.upload-artifact && startsWith(matrix.platform,'windows') }}
-        # signtool-code-sign actions hardcode an SDK path (10.0.17763.0) missing on current runners,
-        # so locate signtool from whichever Windows SDK is installed.
-        env:
-          SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
-        run: |
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
-            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-          if (-not $signtool) { throw "signtool.exe not found" }
-          Write-Host "Using $($signtool.FullName)"
-          $pfx = Resolve-Path "windows\sign.pfx"
-          $exts = '.dll','.exe','.sys','.msix','.msixbundle','.appx','.appxbundle','.msi','.msp','.msm','.cab','.ps1','.psm1'
-          $files = Get-ChildItem dist -Recurse -File | Where-Object { $exts -contains $_.Extension.ToLower() }
-          foreach ($file in $files) {
-            Write-Host "Signing $($file.FullName)"
-            $ok = $false
-            foreach ($attempt in 1..5) {
-              & $signtool.FullName sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /d Hiddify /f $pfx /p $env:SIGN_PASSWORD $file.FullName
-              if ($LASTEXITCODE -eq 0) { $ok = $true; break }
-              Start-Sleep -Seconds $attempt
-            }
-            if (-not $ok) { throw "failed to sign $($file.FullName)" }
-          }
-
-      - name: Copy to out Windows
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          Get-ChildItem -Path dist -Recurse | Select-Object FullName
-          New-Item -ItemType Directory -Path "out" -Force | Out-Null
-          $targets = "${{ matrix.targets }}".Split(',')
-          foreach ($ext in $targets) {
-            $ext = $ext.Trim()
-            $key = "TARGET_NAME_$ext"
-            $targetName = (Get-Item "env:$key").Value
-            
-            $files = Get-ChildItem -Path dist -Recurse -Filter "*.$ext"
-            
-            foreach ($file in $files) {
-                $destination = Join-Path -Path "out" -ChildPath "$targetName.$ext"
-                Move-Item -Path $file.FullName -Destination $destination -Force
-            }
-          }
-          Get-ChildItem -Path out
-          
-      - name: Upload Debug Symbols
-        if: ${{ inputs.upload-artifact && inputs.tag-name != 'draft' }}
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
-          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
-          SENTRY_DIST: ${{ matrix.platform == 'android-aab' && 'google-play' || 'general' }}
-        run: |
-          dart pub global activate sentry_dart_plugin
-          dart run sentry_dart_plugin 
-      
-      
-
-              
-      - name: Copy to out Android APK
-        if: matrix.platform == 'android-apk'
-        run: |
-          mkdir out
-          ls -R ./build/app/outputs
-          cp ./build/app/outputs/flutter-apk/*arm64-v8a*.apk out/${TARGET_NAME_apk}-arm64.apk || echo "no arm64 apk"
-          cp ./build/app/outputs/flutter-apk/*armeabi-v7a*.apk out/${TARGET_NAME_apk}-arm7.apk || echo "no arm7 apk"
-          cp ./build/app/outputs/flutter-apk/*x86_64*.apk out/${TARGET_NAME_apk}-x86_64.apk || echo "no x64 apk"
-          cp ./build/app/outputs/flutter-apk/app-release.apk out/${TARGET_NAME_apk}-universal.apk || echo "no universal apk"
-
-      - name: Copy to out Android AAB
-        if: matrix.platform == 'android-aab'
-        run: |
-          mkdir out
-          ls -R ./build/app/outputs
-          cp ./build/app/outputs/bundle/release/app-release.aab out/hiddify-android-market.aab || echo "no aab"
-
-      - name: Copy to out unix
-        if: startsWith(matrix.platform,'linux') || matrix.platform == 'macos' || matrix.platform == 'ios'
-        run: |
-          ls -R dist/
-          mkdir out
-          mkdir tmp_out
-          
-          for EXT in $(echo ${{ matrix.targets }} | tr ',' '\n'); do
-            KEY=TARGET_NAME_${EXT}
-            FILENAME=${!KEY}
-            echo "For $EXT ($KEY) filename is ${FILENAME}"
-            mv dist/*/*.$EXT tmp_out/${FILENAME}.$EXT
-            ls tmp_out
-            [[ "$EXT" != "gz" ]] && chmod +x tmp_out/${FILENAME}.$EXT || echo "Skipping chmod for gz"
-            if [ "${{matrix.platform}}" == "linux" ];then
-              cp ./.github/help/linux/* tmp_out/
-            else
-              cp ./.github/help/mac-windows/* tmp_out/
-            fi
-            if [[ "${{matrix.platform}}" == 'ios' ]];then
-              echo mv tmp_out/${FILENAME}.$EXT out/
-              mv tmp_out/${FILENAME}.$EXT out/
-            else
-              cd tmp_out
-              # 7z a ${FILENAME}.zip ./
-              # mv ${FILENAME}.zip ../out/
-              # [[ $EXT == 'AppImage' ]]&& mv ${FILENAME}.$EXT ../out/ # added for appimage link
-              mv ${FILENAME}.$EXT ../out/
-              cd ..
-            fi
-          done
-
-      - name: Upload Artifact
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{matrix.platform}}
-          path: ./out
-          retention-days: 1
-
-      - name: Clean up keychain and provisioning profile
-        if: ${{ always() && startsWith(matrix.os,'macos')}}
-        run: |
-          security delete-keychain $RUNNER_TEMP/app-signing.keychain-db ||echo ok
-          rm ~/Library/MobileDevice/Provisioning\ Profiles/*.mobileprovision ||echo ok
-  update-draft:
-    permissions: write-all
-    if: ${{ inputs.upload-artifact }}
-    needs: [build]
+  # The GitHub release of a version tag.
+  # No `permissions` here on purpose, so the job keeps the grant of the calling workflow: when
+  # that was narrowed to actions, contents, id-token and attestations, the create-release API
+  # answered 403 "Resource not accessible by integration" on the v5.2.0 run.
+  release:
+    if: inputs.upload-artifact && inputs.tag-name != 'draft'
+    needs: [codegen, test, android, linux, windows, macos, ios]
     runs-on: ubuntu-latest
-    steps:
-      - name: checkout
-        uses: actions/checkout@v6
-        with:
-          # by default, it uses a depth of 1
-          # this fetches all history so that we can read each commit
-          fetch-depth: 0
-      - name: Download Artifact
-        uses: actions/download-artifact@v7
-        with:
-          merge-multiple: true
-          pattern: "*"
-          path: ./out/
-          
-
-      - name: Display Files Structure
-        run: ls -R
-        working-directory: ./out
-
-      - name: Delete Current Release Assets
-        uses: 8Mi-Tech/delete-release-assets-action@main
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: 'draft'
-          deleteOnlyFromDrafts: false
-          
-      - name: prepare_release_message
-        continue-on-error: true
-        run: |
-          set +e 
-          sed 's|RELEASE_TAG|${{ env.TAG_NAME }}|g' ./.github/release_message.md > release.md
-          pip install gitchangelog pystache mustache markdown
-          prelease=$(curl --silent "https://api.github.com/repos/hiddify/hiddify-app/releases/latest" | grep -Po '"tag_name": "\K([^"]*)') 
-          echo -e "\n\n<details markdown=1><summary>All changes from $current to the latest commit:</summary>\n\n">>release.md
-          gitchangelog "${prelease}.." >> release.md  2>&1 || echo "Error in gitchangelog"
-          echo -e "\n\n</details>">>release.md
-      - name: Create or Update Draft Release
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          files: ./out/*
-          name: 'draft'
-          tag_name: 'draft'
-          body_path: './release.md'
-          prerelease: true
-
-      - name: Create or Update Draft Release
-        uses: softprops/action-gh-release@v3
-        # env:
-          #GITHUB_TOKEN: ${{ secrets.TOKEN_FOR_HIDDIFY_APP_REPO }}
-          # GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-#          GITHUB_REPOSITORY: hiddify/hiddify-app
-        with:
-          files: ./out/*
-          name: 'draft'
-          tag_name: 'draft'
-          body_path: './release.md'
-          target_commitish: ${{ github.sha }}
-          # target_commitish: '530bf77839a74d4f13847ba244a20734ac7ab119'
-          prerelease: true
-          # repository: hiddify/hiddify-app
-
-  upload-release:
-    permissions: write-all
-    if: ${{ inputs.upload-artifact && inputs.tag-name != 'draft' }}
-    needs: [build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: checkout
-        uses: actions/checkout@v6
-
-      - name: Download Artifact
-        uses: actions/download-artifact@v7
-        with:
-          merge-multiple: true
-          pattern: "*"
-          path: ./out/
-
-      - name: Display Files Structure
-        run: |
-          ls -R ./out
-          ls -R ./.github/
-          ls -R ./.git/
-          mv out/hiddify-android-market.aab  hiddify-android-market.aab
-
-      - name: prepare_release_message
-        run: |
-          sed 's|RELEASE_TAG|${{ env.TAG_NAME }}|g' ./.github/release_message.md >> release.md
-
-      - name: Upload Release
-        uses: softprops/action-gh-release@v2
-        if: ${{ success() }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          # prerelease: ${{ env.CHANNEL == 'dev' }}
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          body_path: './release.md'
-          files: ./out/*
-
-      - name: Create service_account.json
-        run: echo '${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}' > service_account.json
-
-      - name: Deploy to Google Play Internal Testers
-        uses: r0adkll/upload-google-play@v1
-        with:
-          serviceAccountJson: service_account.json
-          packageName: app.hiddify.com
-          releaseName: ${{ env.TAG_NAME }}
-          releaseFiles: ./hiddify-android-market.aab
-          track: 'beta'
-
-
-  upload-to-testflight:
-    needs: [build]
-    if: ${{ inputs.upload-artifact &&  inputs.tag-name != 'draft' }}
-    #if: ${{ inputs.upload-artifact }}
-    runs-on: macOS-latest
     timeout-minutes: 30
     steps:
-      - name: Download Artifact
-        uses: actions/download-artifact@v7
-        with:
-          merge-multiple: true
-          pattern: "*ios*"
-          path: ./out/
+      - uses: actions/checkout@v6
 
-      - uses: Apple-Actions/import-codesign-certs@v6
+      # The MSIX ships CI-signed; windows-store-sync.yml replaces it with the Store-signed
+      # copy once the version uploaded in Partner Center is live.
+      - uses: ./.github/actions/publish-release
         with:
-          p12-file-base64: ${{ secrets.APPLE_UPLOAD_CERTIFICATE_P12 }}
-          p12-password: ${{ secrets.APPLE_CERTIFICATE_P12_PASSWORD }}
+          tag: ${{ inputs.tag-name }}
 
-      - uses: Apple-Actions/download-provisioning-profiles@v1
-        with:
-          bundle-id: app.hiddify.com
-          issuer-id: ${{ secrets.APPSTORE_ISSUER_ID }}
-          api-key-id: ${{ secrets.APPSTORE_API_KEY_ID }}
-          api-private-key: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
-      - uses: Apple-Actions/download-provisioning-profiles@v1
-        with:
-          bundle-id: app.hiddify.com.SingBoxPacketTunnel
-          issuer-id: ${{ secrets.APPSTORE_ISSUER_ID }}
-          api-key-id: ${{ secrets.APPSTORE_API_KEY_ID }}
-          api-private-key: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
-  
+  # The moving `draft` release: this commit and its builds. It runs after `release` so that the
+  # two never create releases and upload assets with the same token at the same time. A failed
+  # platform build does not block it: the draft gets whatever the other platforms built, and
+  # with no build at all the previous draft stays.
+  draft:
+    if: >-
+      !cancelled() && inputs.upload-artifact && needs.test.result == 'success' &&
+      (needs.release.result == 'success' || needs.release.result == 'skipped')
+    needs: [test, android, linux, windows, macos, ios, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
 
-
-      - name: Import Apple Mobile Provisioning Profile
+      - name: Warn about failed builds
+        if: contains(needs.*.result, 'failure')
         run: |
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          echo "${{secrets.APPLE_DIST_PROVISIONING_PROFILES_TARGZ_BASE64}}"|base64 --decode | tar xz -C ~/Library/MobileDevice/Provisioning\ Profiles
-        #echo "${{secrets.NEW_APPLE_STORE_PROVISIONING_PROFILES_TARXZ_BASE64}}"|base64 --decode | tar xJ -C ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "::warning::Some platform builds failed; the draft release only has the platforms that built."
 
-      - uses: Apple-Actions/upload-testflight-build@v4
+      - uses: ./.github/actions/publish-release
         with:
-          app-path: 'out/Hiddify-iOS.ipa' 
-          issuer-id: ${{ secrets.APPSTORE_ISSUER_ID }}
-          api-key-id: ${{ secrets.APPSTORE_API_KEY_ID }}
-          api-private-key: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
+          tag: draft
+          replace: true
+          attach-android-bundle: true
+
+  # The Play bundle (google-play.yml). A failed GitHub release stops it: a version reaches Play only
+  # when it was published here.
+  google-play:
+    if: >-
+      !cancelled() && inputs.upload-artifact && needs.test.result == 'success' &&
+      (needs.release.result == 'success' || needs.release.result == 'skipped')
+    needs: [test, android, release]
+    uses: ./.github/workflows/google-play.yml
+    secrets: inherit
+    permissions:
+      actions: read
+      # the android-build/<code> tags
+      contents: write
+    with:
+      tag-name: ${{ inputs.tag-name }}
+      channel: ${{ inputs.channel }}
+
+  # Like the releases, it waits for every build, also those it does not upload.
+  testflight:
+    if: inputs.upload-artifact
+    needs: [codegen, test, android, linux, windows, macos, ios]
+    uses: ./.github/workflows/testflight.yml
+    secrets: inherit
+    permissions:
+      actions: read
+      # The ios-build/<version>/<build> tags
+      contents: write
+
+  # ---- Caches ----
+
+  # The jobs above cache the Flutter SDK and the pub packages (setup-flutter). Each job has
+  # restored or saved its caches by now, so a cache that nothing touched since this run started
+  # is an older one - of an earlier Flutter version or pubspec.lock - and is removed. Not after
+  # a failed or skipped job: its caches were not touched either.
+  prune-caches:
+    needs: [codegen, test, android, linux, windows, macos, ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Remove the caches this run did not use
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          started="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at)"
+          echo "Run started at $started"
+          caches="$(gh cache list --limit 1000 --json id,key,ref,lastAccessedAt,sizeInBytes)"
+          echo "Kept:"
+          jq -r --arg started "$started" '.[] | select(.lastAccessedAt[0:19] >= $started[0:19])
+            | "  \(.key) (\(.ref), \(.sizeInBytes / 1048576 | floor) MB)"' <<< "$caches"
+          echo "Removed:"
+          jq -r --arg started "$started" '.[] | select(.lastAccessedAt[0:19] < $started[0:19])
+            | [.id, .key, .ref, .lastAccessedAt] | @tsv' <<< "$caches" \
+          | while IFS=$'\t' read -r id key ref accessed; do
+              gh cache delete "$id"
+              echo "  $key ($ref, last used $accessed)"
+            done
+
+  # ---- VirusTotal badges in the release notes ----
+
+  virustotal-release:
+    needs: release
+    uses: ./.github/workflows/virustotal_scan.yml
+    secrets: inherit
+    permissions:
+      contents: write
+    with:
+      release_tag: ${{ inputs.tag-name }}
+
+  virustotal-draft:
+    # `draft` runs when `release` was skipped, which would skip this job too without a condition.
+    if: ${{ !cancelled() && needs.draft.result == 'success' }}
+    needs: draft
+    uses: ./.github/workflows/virustotal_scan.yml
+    secrets: inherit
+    permissions:
+      contents: write
+    with:
+      release_tag: draft

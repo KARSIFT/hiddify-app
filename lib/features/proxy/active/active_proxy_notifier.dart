@@ -1,29 +1,47 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:fpdart/fpdart.dart' show unit;
 import 'package:hiddify/core/haptic/haptic_service.dart';
+import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/constants.dart';
+import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/utils/throttler.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
 import 'package:hiddify/features/proxy/data/proxy_repository.dart';
-import 'package:hiddify/features/proxy/model/ip_info_entity.dart' as oldipinfo;
+import 'package:hiddify/features/proxy/model/connection_health.dart';
+import 'package:hiddify/features/proxy/model/ip_info_entity.dart';
+import 'package:hiddify/features/proxy/model/proxy_entity.dart';
 import 'package:hiddify/features/proxy/model/proxy_failure.dart';
-import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
+import 'package:hiddify/features/proxy/widget/upload_speed.dart';
+import 'package:hiddify/features/settings/data/config_option_repository.dart';
+import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart' hide IpInfo;
 import 'package:hiddify/hiddifycore/init_signal.dart';
+import 'package:hiddify/singbox/model/singbox_config_enum.dart';
 
 import 'package:hiddify/utils/riverpod_utils.dart';
 import 'package:hiddify/utils/utils.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:meta/meta.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:rxdart/rxdart.dart';
 
 part 'active_proxy_notifier.g.dart';
 
+String? _ipinfoUrlFromHeaders(Map<String, dynamic>? headers) {
+  final value = headers?['ipinfo-url'];
+  if (value is! String) return null;
+  final url = value.trim();
+  return isUrl(url) ? url : null;
+}
+
 @riverpod
 class IpInfoNotifier extends _$IpInfoNotifier with AppLogger {
   @override
-  Future<oldipinfo.IpInfo> build() async {
+  Future<IpInfo> build() async {
     ref.disposeDelay(const Duration(seconds: 20));
     final cancelToken = CancelToken();
     Timer? timer;
@@ -47,11 +65,16 @@ class IpInfoNotifier extends _$IpInfoNotifier with AppLogger {
     }
 
     _forceCheck = false;
-    final info = await ref.watch(proxyRepositoryProvider).getCurrentIpInfo(cancelToken).getOrElse((err) {
-      loggy.warning("error getting proxy ip info", err, StackTrace.current);
-      // throw err; //hiddify: remove exception to be logged
-      throw const UnknownIp();
-    }).run();
+    final customIpInfoUrl = _ipinfoUrlFromHeaders(ref.watch(activeProfileProvider).valueOrNull?.populatedHeaders);
+    final info = await ref
+        .watch(proxyRepositoryProvider)
+        .getCurrentIpInfo(cancelToken, customIpInfoUrl: customIpInfoUrl)
+        .getOrElse((err) {
+          loggy.warning("error getting proxy ip info", err, StackTrace.current);
+          // throw err; //hiddify: remove exception to be logged
+          throw const UnknownIp();
+        })
+        .run();
 
     timer = Timer(const Duration(seconds: 10), () {
       loggy.debug("entering idle mode");
@@ -75,10 +98,12 @@ class IpInfoNotifier extends _$IpInfoNotifier with AppLogger {
   }
 }
 
+/// The core's main proxy list: each group with only the item it selected, and the active chain
+/// hop. The active proxy and the home proxy card share this one stream.
 @Riverpod(keepAlive: true)
-class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
+class MainOutboundsNotifier extends _$MainOutboundsNotifier with AppLogger {
   @override
-  Stream<OutboundInfo> build() {
+  Stream<OutboundGroupList> build() {
     // ref.disposeDelay(const Duration(seconds: 20));
     final serviceRunning = ref.watch(serviceRunningProvider);
     // The core is set up again when the app comes back from the background, on
@@ -91,7 +116,10 @@ class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
       _resubscribeDelay = _minResubscribeDelay;
     }
     if (!serviceRunning) {
-      return Stream.error(const ServiceNotRunning());
+      // Emit an empty list, so the active proxy becomes an empty outbound (delay 0) and
+      // disconnect clears the last ping. Stream.error alone kept the previous AsyncData via
+      // copyWithPrevious, so the tray/dock stayed green and the UI still showed the old ms value.
+      return Stream.value(OutboundGroupList());
     }
     Timer? resubscribe;
     ref.onDispose(() => resubscribe?.cancel());
@@ -103,13 +131,12 @@ class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
         // tunnel itself is fine, so the last known outbound stays and the stream is
         // opened again below.
         .where((event) => event.isRight())
-        .map((event) => event.getOrElse((l) => List<OutboundGroup>.empty()))
-        .map((event) => event.firstOrNull?.items.first ?? OutboundInfo())
-        .doOnData((info) {
+        .map((event) => event.getOrElse((l) => OutboundGroupList()))
+        .doOnData((list) {
           // The first event is the core service's cached list, sent even when
           // the call fails; only a later one shows the stream really works.
           if (++received > 1) _resubscribeDelay = _minResubscribeDelay;
-          _handleConnectionHaptic(info.urlTestDelay);
+          _handleConnectionHaptic(_activeOf(list, ref.read(ConfigOptions.chainStatus)).urlTestDelay);
         })
         .doOnDone(() {
           // gRPC ends the stream when its connection drops, e.g. once iOS suspends
@@ -148,6 +175,23 @@ class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
       Future.delayed(const Duration(milliseconds: 150), haptic.heavyImpact);
     }
   }
+}
+
+/// The outbound the traffic leaves through, whose ping tells whether the whole path works: with
+/// extra security the hop (it dials through the user's pick), else the pick, the main group's only item.
+OutboundInfo _activeOf(OutboundGroupList list, ChainStatus chain) => chain.isExtraSecurity() && list.hasChainHop()
+    ? list.chainHop
+    : list.items.firstOrNull?.items.firstOrNull ?? OutboundInfo();
+
+@Riverpod(keepAlive: true)
+class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
+  // Follows the shared list state for state, loading and error alike, so readers see what
+  // they saw when this notifier owned the stream.
+  @override
+  AsyncValue<OutboundInfo> build() {
+    final chain = ref.watch(ConfigOptions.chainStatus);
+    return ref.watch(mainOutboundsNotifierProvider).whenData((list) => _activeOf(list, chain));
+  }
 
   final _urlTestThrottler = Throttler(const Duration(seconds: 1));
 
@@ -163,4 +207,90 @@ class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
       }
     });
   }
+
+  /// Tests the upload speed of what the traffic leaves through, as its ping does.
+  Future<void> uploadTest() async {
+    final bytes = uploadTestBytes(ref);
+    await ref.read(hapticServiceProvider.notifier).lightImpact();
+    await ref.read(proxyRepositoryProvider).uploadTest("", bytes).getOrElse((err) {
+      loggy.warning("error testing upload", err);
+      final t = ref.read(translationsProvider).requireValue;
+      ref.read(inAppNotificationControllerProvider).showErrorToast(t.pages.proxies.upload.failed);
+      return unit;
+    }).run();
+  }
+
+  /// Tests the download speed of what the traffic leaves through.
+  Future<void> downloadTest() async {
+    final bytes = uploadTestBytes(ref);
+    await ref.read(hapticServiceProvider.notifier).lightImpact();
+    await ref.read(proxyRepositoryProvider).downloadTest("", bytes).getOrElse((err) {
+      loggy.warning("error testing download", err);
+      final t = ref.read(translationsProvider).requireValue;
+      ref.read(inAppNotificationControllerProvider).showErrorToast(t.pages.proxies.upload.failed);
+      return unit;
+    }).run();
+  }
+
+  /// Hands [mainGroup]'s choice to the lowest-delay group.
+  Future<void> switchToLowest(String mainGroup) async {
+    await ref.read(hapticServiceProvider.notifier).lightImpact();
+    await ref.read(proxyRepositoryProvider).selectProxy(mainGroup, lowestGroupTag).map((_) => true).getOrElse((err) {
+      loggy.warning("error switching to lowest", err);
+      final t = ref.read(translationsProvider).requireValue;
+      ref.read(inAppNotificationControllerProvider).showErrorToast(t.pages.proxies.switchFailed);
+      return false;
+    }).run();
+  }
+}
+
+/// What the home proxy card shows; null until the core has sent a message.
+@Riverpod(keepAlive: true)
+class ActiveProxyCard extends _$ActiveProxyCard {
+  /// The chain and mode whose hop is connecting, and since when.
+  ({String hop, DateTime since})? _connecting;
+
+  @visibleForTesting
+  DateTime now() => DateTime.now();
+
+  @override
+  ActiveProxyCardData? build() {
+    final list = ref.watch(mainOutboundsNotifierProvider).valueOrNull;
+    if (list == null) return null;
+    final chain = ref.watch(ConfigOptions.chainStatus);
+    final card = ActiveProxyCardData.from(
+      list,
+      chain: chain,
+      hopMode: ref.watch(chain.isUnblocker() ? ConfigOptions.unblockerMode : ConfigOptions.extraSecurityMode),
+    );
+    if (card == null || card.hopStatus != StepStatus.connecting) {
+      _connecting = null;
+      return card;
+    }
+    // Another chain or mode is another hop: its wait starts over.
+    final hop = '${chain.name}/${card.hopMode.name}';
+    if (_connecting?.hop != hop) _connecting = (hop: hop, since: now());
+    final waited = now().difference(_connecting!.since);
+    // build again when the hop turns slow, then failed
+    final next = [
+      ActiveProxyCardData.hopSlowAfter,
+      ActiveProxyCardData.hopFailAfter,
+    ].where((d) => d > waited).firstOrNull;
+    if (next != null) {
+      final timer = Timer(next - waited, ref.invalidateSelf);
+      ref.onDispose(timer.cancel);
+    }
+    return card.hopWaited(waited);
+  }
+}
+
+/// Each step of the path the traffic takes; null while the core is not running or has not sent
+/// its list yet.
+@Riverpod(keepAlive: true)
+ConnectionHealth? connectionHealth(Ref ref) {
+  final status = ref.watch(connectionNotifierProvider).valueOrNull;
+  if (status == null || !status.isRunning) return null;
+  final list = ref.watch(mainOutboundsNotifierProvider).valueOrNull;
+  if (list == null) return null;
+  return ConnectionHealth.from(status, list, ref.watch(ConfigOptions.chainStatus));
 }

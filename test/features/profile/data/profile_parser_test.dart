@@ -67,6 +67,11 @@ Map<String, dynamic> decodeOverride({Map<String, dynamic>? headers, UserOverride
 class _SelectionCore implements HiddifyCoreService {
   String selected = 'balance';
   bool failSelection = false;
+  int starts = 0;
+  int reloads = 0;
+
+  /// Runs while a start or reload is in progress, as a disconnect by the user would.
+  Future<void> Function()? duringStart;
 
   @override
   TaskEither<String, Unit> setup() => TaskEither.of(unit);
@@ -79,13 +84,17 @@ class _SelectionCore implements HiddifyCoreService {
 
   @override
   TaskEither<ConnectionFailure, Unit> start(String path, String name, bool disableMemoryLimit) => TaskEither(() async {
+    starts++;
     selected = 'balance';
+    await duringStart?.call();
     return right(unit);
   });
 
   @override
   TaskEither<String, Unit> reload(String path, String name, bool disableMemoryLimit) => TaskEither(() async {
+    reloads++;
     selected = 'balance';
+    await duringStart?.call();
     return right(unit);
   });
 
@@ -115,9 +124,11 @@ class _SelectionRepository extends ConnectionRepositoryImpl {
       );
 
   final String? selection;
+  Future<Either<ConnectionFailure, String?>> Function()? prepare;
 
   @override
-  TaskEither<ConnectionFailure, String?> prepareProfile(ProfileEntity profile) => TaskEither.of(selection);
+  TaskEither<ConnectionFailure, String?> prepareProfile(ProfileEntity profile) =>
+      prepare == null ? TaskEither.of(selection) : TaskEither(prepare!);
 
   @override
   TaskEither<ConnectionFailure, Unit> applyConfigOption(ProfileEntity profile) => TaskEither.of(unit);
@@ -311,6 +322,89 @@ void main() {
       expect(core.selected, 'stopped');
     });
 
+    test('selects nothing after a start or reload the user cancelled', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final core = _SelectionCore();
+      final provider = Provider((ref) => _SelectionRepository(ref, core, prefs, 'lowest'));
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final repo = container.read(provider);
+      core.duringStart = () => repo.disconnect().run();
+      final profile = AggregateMode.lowest.profile('All subscriptions', DateTime(2026));
+      expect((await repo.connect(profile, false).run()).isRight(), true);
+      expect(core.selected, 'stopped');
+      expect((await repo.reconnect(profile, false).run()).isRight(), true);
+      expect(core.selected, 'stopped');
+    });
+
+    group('aggregate preparation', () {
+      late _SelectionCore core;
+      late _SelectionRepository repo;
+      final profile = AggregateMode.lowest.profile('All subscriptions', DateTime(2026));
+
+      setUp(() async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        core = _SelectionCore();
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        repo = container.read(Provider((ref) => _SelectionRepository(ref, core, prefs, 'lowest')));
+      });
+
+      test('disconnect during preparation cancels both start and reload', () async {
+        repo.prepare = () async {
+          await repo.disconnect().run();
+          return right('lowest');
+        };
+        expect((await repo.connect(profile, false).run()).isRight(), true);
+        expect((await repo.reconnect(profile, false).run()).isRight(), true);
+        expect(core.starts, 0);
+        expect(core.reloads, 0);
+        expect(core.selected, 'stopped');
+      });
+
+      test('only the latest overlapping preparation can reload and select', () async {
+        final started = Completer<void>();
+        final release = Completer<void>();
+        repo.prepare = () async {
+          started.complete();
+          await release.future;
+          return right('old');
+        };
+        final first = repo.reconnect(profile, false).run();
+        await started.future;
+        var secondStarted = false;
+        repo.prepare = () async {
+          secondStarted = true;
+          return right('new');
+        };
+        final second = repo.reconnect(profile, false).run();
+        await Future<void>.delayed(Duration.zero);
+        expect(secondStarted, false);
+        release.complete();
+        await Future.wait([first, second]);
+        expect(core.reloads, 1);
+        expect(core.selected, 'new');
+      });
+
+      test('a failed switch stops the previous tunnel and reports the failure', () async {
+        const failure = ConnectionFailure.unexpected('invalid aggregate');
+        repo.prepare = () async => left(failure);
+        final result = await repo.reconnect(profile, false).run();
+        expect(result.getLeft().toNullable(), failure);
+        expect(core.reloads, 0);
+        expect(core.selected, 'stopped');
+      });
+    });
+
+    test('keeps every server running instead of the keep top default', () {
+      for (final mode in AggregateMode.values) {
+        final override = jsonDecode(mode.profile('All subscriptions', DateTime(2026)).profileOverride()) as Map;
+        expect(override['keep-top'], -1);
+      }
+    });
+
     test('fails explicitly for an empty pool or a detour to a discarded group', () {
       expect(() => aggregateConfig([], strategy: 'lowest-delay'), throwsFormatException);
       final invalid = config('one.example');
@@ -325,6 +419,7 @@ void main() {
   const validBaseUrl = "https://example.com/configurations/user1/filename.yaml";
   const validExtendedUrl = "https://example.com/configurations/user1/filename.yaml?test#b";
   const validSupportUrl = "https://example.com/support";
+  const validIpinfoUrl = "https://example.com/ipapi/json";
 
   group("parse", () {
     test("Should use filename in url with no headers and fragment", () {
@@ -388,6 +483,7 @@ void main() {
         "subscription-userinfo": ["upload=0;download=1024;total=10240.5;expire=1704054600.55"],
         "profile-web-page-url": [validBaseUrl],
         "support-url": [validSupportUrl],
+        "ipinfo-url": [validIpinfoUrl],
       };
       // This fix occurs in the _downloadProfile method within ProfileParser, and the fixed headers are passed to populateHeaders
       final fixedHeaders = headers.map((key, value) {
@@ -397,6 +493,7 @@ void main() {
       final allHeaders = ProfileParser.populateHeaders(content: '', remoteHeaders: fixedHeaders);
       expect(allHeaders.isRight(), true);
       allHeaders.match((l) {}, (r) {
+        expect(r['ipinfo-url'], equals(validIpinfoUrl));
         final profile = ProfileParser.parse(
           tempFilePath: '',
           profile: ProfileEntity.remote(
@@ -429,6 +526,8 @@ void main() {
               );
               expect(rp.webPageUrl, equals(validBaseUrl));
               expect(rp.supportUrl, equals(validSupportUrl));
+              // Kept in populatedHeaders only — not a dedicated entity/DB field.
+              expect(rp.populatedHeaders?['ipinfo-url'], equals(validIpinfoUrl));
             },
             local: (lp) {},
           );
@@ -663,6 +762,33 @@ void main() {
     });
   });
 
+  group("profile-title base64", () {
+    test("decodes a padded value", () {
+      expect(ProfileParser.decodeBase64Title(base64.encode(utf8.encode("My VPN"))), equals("My VPN"));
+    });
+
+    test("decodes a value without padding (previously threw)", () {
+      final padded = base64.encode(utf8.encode("Stockholm 1"));
+      expect(padded.endsWith("="), isTrue);
+      expect(ProfileParser.decodeBase64Title(padded.replaceAll("=", "")), equals("Stockholm 1"));
+    });
+
+    test("invalid base64 falls through to the next name source (previously threw)", () {
+      expectRemote(
+        parseRemoteWithHeaders({"profile-title": "base64:not base64!"}, url: "https://example.com/sub#Fallback"),
+        (rp) => expect(rp.name, equals("Fallback")),
+      );
+    });
+
+    test("parse() uses an unpadded base64 title (previously threw)", () {
+      final unpadded = base64.encode(utf8.encode("Stockholm 1")).replaceAll("=", "");
+      expectRemote(
+        parseRemoteWithHeaders({"profile-title": "base64:$unpadded"}),
+        (rp) => expect(rp.name, equals("Stockholm 1")),
+      );
+    });
+  });
+
   group("subscription-userinfo robustness (#10)", () {
     test("parses a normal header", () {
       expectRemote(
@@ -729,6 +855,53 @@ void main() {
       );
     });
 
+    test("an infinite total is unlimited, not a rejected profile", () {
+      expectRemote(
+        parseRemoteWithHeaders({
+          "profile-title": "p",
+          "subscription-userinfo": "upload=100;download=200;total=1e999;expire=1704054600",
+        }),
+        (rp) {
+          expect(rp.subInfo!.download, equals(200));
+          expect(rp.subInfo!.total, equals(ProfileParser.infiniteTrafficThreshold + 1));
+          expect(rp.subInfo!.expire, equals(DateTime.fromMillisecondsSinceEpoch(1704054600 * 1000)));
+        },
+      );
+    });
+
+    test("NaN or negative upload yields null subInfo but still parses", () {
+      for (final upload in ["NaN", "-1", "-Infinity"]) {
+        expectRemote(
+          parseRemoteWithHeaders({
+            "profile-title": "p",
+            "subscription-userinfo": "upload=$upload;download=200;total=1000;expire=1704054600",
+          }),
+          (rp) {
+            expect(rp.subInfo, isNull);
+            expect(rp.name, equals("p"));
+          },
+        );
+      }
+    });
+
+    test("an expiry beyond DateTime's range is no expiry", () {
+      for (final expire in ["9999999999999", "99999999999999999999", "1e999"]) {
+        expectRemote(
+          parseRemoteWithHeaders({
+            "profile-title": "p",
+            "subscription-userinfo": "upload=100;download=200;total=1000;expire=$expire",
+          }),
+          (rp) {
+            expect(rp.subInfo!.total, equals(1000));
+            expect(
+              rp.subInfo!.expire,
+              equals(DateTime.fromMillisecondsSinceEpoch(ProfileParser.infiniteTimeThreshold * 1000)),
+            );
+          },
+        );
+      }
+    });
+
     test("decimals are truncated to int", () {
       expectRemote(
         parseRemoteWithHeaders({
@@ -762,6 +935,15 @@ void main() {
       expectRemote(
         parseRemoteWithHeaders({"profile-title": "p", "profile-update-interval": "1.5"}),
         (rp) => expect(rp.options, isNull),
+      );
+    });
+
+    // a number of hours past what a Duration holds made a wrong, even negative, interval
+    test("a huge interval is held to a year", () {
+      expectRemote(
+        parseRemoteWithHeaders({"profile-title": "p", "profile-update-interval": "999999999999999"}),
+        (rp) =>
+            expect(rp.options, equals(const ProfileOptions(updateInterval: Duration(hours: maxUpdateIntervalHours)))),
       );
     });
 
@@ -818,7 +1000,7 @@ void main() {
     test("warp header sets extra_security + warp mode", () {
       final o = decodeOverride(headers: {"extra-security": "warp"});
       expect(o["chain-status"], equals("extra_security"));
-      expect((o["extra-security"] as Map)["mode"], equals("warp"));
+      expect((o["extra-security"] as Map)["mode"], equals("warp_auto"));
     });
 
     test("psiphon header sets psiphon mode", () {
@@ -848,7 +1030,7 @@ void main() {
 
     test("UserOverride enables warp without a header", () {
       final o = decodeOverride(userOverride: const UserOverride(extraSecurity: "warp"));
-      expect((o["extra-security"] as Map)["mode"], equals("warp"));
+      expect((o["extra-security"] as Map)["mode"], equals("warp_auto"));
     });
 
     test("UserOverride takes precedence over the header", () {
@@ -864,7 +1046,7 @@ void main() {
         headers: {"extra-security": "warp"},
         userOverride: const UserOverride(extraSecurity: "garbage"),
       );
-      expect((o["extra-security"] as Map)["mode"], equals("warp"));
+      expect((o["extra-security"] as Map)["mode"], equals("warp_auto"));
     });
   });
 
@@ -964,6 +1146,17 @@ void main() {
       expect(ProfileParser.protocol('anytls://pass@1.2.3.4:443'), 'Anytls');
       expect(ProfileParser.protocol('naive+https://u:p@1.2.3.4:443'), 'Naive');
       expect(ProfileParser.protocol('socks://u:p@1.2.3.4:1080'), 'SOCKS');
+    });
+
+    test('an OpenVPN profile, as a file or a link', () {
+      expect(
+        ProfileParser.protocol(
+          'client\ndev tun\nremote vpn.example.com 1194\n<ca>\n-----BEGIN CERTIFICATE-----\n</ca>',
+        ),
+        'OpenVPN',
+      );
+      expect(ProfileParser.protocol('ovpn://Y2xpZW50'), 'OpenVPN');
+      expect(ProfileParser.protocol('ovpn://Y2xpZW50#Office'), 'Office');
     });
 
     test('other link schemes prefer the link name', () {

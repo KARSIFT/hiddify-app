@@ -32,6 +32,10 @@ CloseApplications=yes
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 
+[InstallDelete]
+; Remove the 5.0.5 launcher before copying the bundled core.
+Type: files; Name: "{app}\HiddifyCli.exe"
+
 [Files]
 Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

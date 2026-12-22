@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
-import 'package:toastification/toastification.dart';
+
+Widget _app() => MaterialApp(scaffoldMessengerKey: appScaffoldMessengerKey, home: const Scaffold());
 
 void main() {
   testWidgets('rapid Android update results never overlap, including animation frames', (tester) async {
-    await tester.pumpWidget(const ToastificationWrapper(child: MaterialApp(home: Scaffold())));
+    await tester.pumpWidget(_app());
     final notifications = InAppNotificationController();
     notifications.showErrorToast('0 updated, 1 failed');
     await tester.pump();
@@ -29,7 +30,7 @@ void main() {
   });
 
   testWidgets('several results queued before a frame leave only the latest card', (tester) async {
-    await tester.pumpWidget(const ToastificationWrapper(child: MaterialApp(home: Scaffold())));
+    await tester.pumpWidget(_app());
     final notifications = InAppNotificationController();
     notifications.showErrorToast('first failure');
     notifications.showErrorToast('second failure');
@@ -50,7 +51,7 @@ void main() {
   });
 
   testWidgets('update notifications replace the previous message and close automatically', (tester) async {
-    await tester.pumpWidget(const ToastificationWrapper(child: MaterialApp(home: Scaffold())));
+    await tester.pumpWidget(_app());
     final notifications = InAppNotificationController();
     notifications.showSuccessToast('3 subscriptions updated');
     await tester.pumpAndSettle();
