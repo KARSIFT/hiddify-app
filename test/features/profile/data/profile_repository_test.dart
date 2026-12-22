@@ -10,6 +10,7 @@ import 'package:hiddify/features/profile/data/profile_data_source.dart';
 import 'package:hiddify/features/profile/data/profile_parser.dart';
 import 'package:hiddify/features/profile/data/profile_path_resolver.dart';
 import 'package:hiddify/features/profile/data/profile_repository.dart';
+import 'package:hiddify/features/profile/model/aggregate_profile.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/model/profile_failure.dart';
 import 'package:hiddify/features/profile/model/profile_sort_enum.dart';
@@ -75,6 +76,9 @@ class _FakeDataSource implements ProfileDataSource {
 
   @override
   Future<void> edit(String id, ProfileEntriesCompanion entry) async => edits.add((id, entry));
+
+  @override
+  Future<void> deleteById(String id, bool isActive) async {}
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -201,6 +205,26 @@ void main() {
       final source = _FakeDataSource(remoteEntry.copyWith(active: true));
       await _Repo(source, paths).upsertRemote(remoteEntry.url!, activate: true).run();
       expect(activated(source, remoteEntry.id), false);
+    });
+  });
+
+  group("deleting a profile", () {
+    test("deletes the aggregate configs too, and no other profile's", () async {
+      final other = paths.file('other-id');
+      final aggregates = [for (final mode in AggregateMode.values) paths.file(mode.id)];
+      for (final file in [paths.file(remoteEntry.id), other, ...aggregates]) {
+        await file.writeAsString('{}');
+      }
+      final result = await _Repo(_FakeDataSource(), paths).deleteById(remoteEntry.id, false).run();
+      expect(result.isRight(), true);
+      expect(paths.directory.listSync().map((f) => f.path), [other.path]);
+    });
+
+    test("succeeds when no aggregate config was built", () async {
+      await paths.file(remoteEntry.id).writeAsString('{}');
+      final result = await _Repo(_FakeDataSource(), paths).deleteById(remoteEntry.id, false).run();
+      expect(result.isRight(), true);
+      expect(paths.directory.listSync(), isEmpty);
     });
   });
 

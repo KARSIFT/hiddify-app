@@ -51,6 +51,7 @@ if (keystorePropertiesFile.exists()) {
 def dartDefines = (project.findProperty('dart-defines') ?: '').toString().split(',')
         .findAll { it }
         .collect { new String(it.decodeBase64(), 'UTF-8') }
+def isKarsift = project.findProperty('karsiftBuild') == 'true'
 // Google Play updates the app itself, so its build does not ask to install packages.
 def isGooglePlay = dartDefines.contains('release=google-play')
 
@@ -78,8 +79,11 @@ android {
     }
 
     defaultConfig {
-        applicationId project.findProperty('karsiftBuild') == 'true' ? 'com.karsift.hiddify' : 'app.hiddify.com'
-        manifestPlaceholders = [appLabel: project.findProperty('karsiftBuild') == 'true' ? 'Hiddify Karsift' : 'Hiddify']
+        applicationId isKarsift ? 'com.karsift.hiddify' : 'app.hiddify.com'
+        manifestPlaceholders = [
+            appLabel: isKarsift ? 'Hiddify Karsift' : 'Hiddify',
+            shortcutResource: isKarsift ? '@xml/shortcuts_karsift' : '@xml/shortcuts'
+        ]
         minSdkVersion flutter.minSdkVersion
         targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()

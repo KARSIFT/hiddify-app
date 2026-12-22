@@ -214,7 +214,8 @@ class UpdateProfileNotifier extends _$UpdateProfileNotifier with AppLogger {
               loggy.info('successfully updated profile');
 
               await ref.read(activeProfileProvider.future).then((active) async {
-                if (active != null && (active.id == profile.id || AggregateMode.fromId(active.id) != null)) {
+                // Update All rebuilds the aggregate once, after the last download.
+                if (active != null && (active.id == profile.id || (!isBulk && AggregateMode.fromId(active.id) != null))) {
                   await ref.read(connectionNotifierProvider.notifier).reconnect(active, reportError: false);
                 }
               });

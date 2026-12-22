@@ -2,11 +2,15 @@ import 'dart:convert';
 
 import 'package:dartx/dartx.dart';
 import 'package:hiddify/core/localization/translations.dart';
+import 'package:hiddify/core/model/failures.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
+import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
+import 'package:hiddify/features/profile/model/aggregate_profile.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
+import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
 import 'package:meta/meta.dart';
@@ -166,20 +170,37 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
       }
       await _saveFailing(failing);
 
+      // The aggregate reload is independent of subscription health and retry scheduling.
+      Object? reloadError;
+      if (successCount > 0) {
+        final active = await ref.read(activeProfileProvider.future);
+        if (active != null && AggregateMode.fromId(active.id) != null) {
+          try {
+            await ref.read(connectionNotifierProvider.notifier).reconnect(active, reportError: false);
+          } catch (error, stack) {
+            loggy.warning("failed to reload updated aggregate", error, stack);
+            reloadError = error;
+          }
+        }
+      }
+
       // Only a manual run (forced) reports; the periodic background run stays silent.
       if (force && (successCount > 0 || failedNames.isNotEmpty)) {
         final t = ref.read(translationsProvider).requireValue;
         final notification = ref.read(inAppNotificationControllerProvider);
-        if (failedNames.isEmpty) {
-          notification.showSuccessToast(t.pages.profiles.msg.update.bulkSuccess(count: successCount));
+        final summary = failedNames.isEmpty
+            ? t.pages.profiles.msg.update.bulkSuccess(count: successCount)
+            : t.pages.profiles.msg.update.bulkPartial(
+                success: successCount,
+                failed: failedNames.length,
+                names: failedNames.join(", "),
+              );
+        if (reloadError != null) {
+          notification.showErrorToast('$summary\n${t.presentShortError(reloadError, action: t.connection.failed)}');
+        } else if (failedNames.isEmpty) {
+          notification.showSuccessToast(summary);
         } else {
-          notification.showErrorToast(
-            t.pages.profiles.msg.update.bulkPartial(
-              success: successCount,
-              failed: failedNames.length,
-              names: failedNames.join(", "),
-            ),
-          );
+          notification.showErrorToast(summary);
         }
       }
     } finally {

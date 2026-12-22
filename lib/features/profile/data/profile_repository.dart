@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
 import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
@@ -9,6 +11,7 @@ import 'package:hiddify/features/profile/data/profile_data_mapper.dart';
 import 'package:hiddify/features/profile/data/profile_data_source.dart';
 import 'package:hiddify/features/profile/data/profile_parser.dart';
 import 'package:hiddify/features/profile/data/profile_path_resolver.dart';
+import 'package:hiddify/features/profile/model/aggregate_profile.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/model/profile_failure.dart';
 import 'package:hiddify/features/profile/model/profile_sort_enum.dart';
@@ -120,9 +123,27 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
   TaskEither<ProfileFailure, Unit> deleteById(String id, bool isActive) {
     return TaskEither.tryCatch(() async {
       await _profileDataSource.deleteById(id, isActive);
-      await _profilePathResolver.file(id).delete();
+      try {
+        await _profilePathResolver.file(id).delete();
+      } finally {
+        await _deleteAggregateConfigs();
+      }
       return unit;
     }, ProfileUnexpectedFailure.new);
+  }
+
+  /// Deletes the configs built from all the profiles, which hold the servers of a deleted one too. They are built
+  /// again on the next connect. The profile is already gone here, so a failure is logged, not returned.
+  Future<void> _deleteAggregateConfigs() async {
+    for (final mode in AggregateMode.values) {
+      try {
+        await _profilePathResolver.file(mode.id).delete();
+      } on PathNotFoundException {
+        // never built, or already deleted
+      } on FileSystemException catch (error, stackTrace) {
+        loggy.warning("could not delete the aggregate config [${mode.id}]", error, stackTrace);
+      }
+    }
   }
 
   @override

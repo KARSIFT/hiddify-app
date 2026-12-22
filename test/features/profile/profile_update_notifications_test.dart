@@ -11,6 +11,7 @@ import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/data/profile_parser.dart';
 import 'package:hiddify/features/profile/data/profile_repository.dart';
+import 'package:hiddify/features/profile/model/aggregate_profile.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/model/profile_failure.dart';
 import 'package:hiddify/features/profile/model/profile_sort_enum.dart';
@@ -74,10 +75,12 @@ class _Active extends ActiveProfile {
 
 class _Reconnect extends ConnectionNotifier {
   bool? reportedError;
+  final attempts = <String?>[];
   @override
   Stream<ConnectionStatus> build() => Stream.value(const Connected());
   @override
   Future<void> reconnect(ProfileEntity? profile, {bool reportError = true}) {
+    attempts.add(profile?.id);
     reportedError = reportError;
     return Future.error(StateError('reload failed'));
   }
@@ -135,6 +138,32 @@ void main() {
     repo.failures.add(repo.profiles.first.url);
     await container.read(foregroundProfilesUpdateNotifierProvider.notifier).updateProfiles();
     expect(notifications.messages, isEmpty);
+  });
+
+  test('Update All reloads the aggregate once and keeps successful subscriptions healthy on reload failure', () async {
+    active.profile = AggregateMode.lowest.profile('All subscriptions', DateTime(2026));
+    container.invalidate(activeProfileProvider);
+    await container.read(activeProfileProvider.future);
+    await container.read(foregroundProfilesUpdateNotifierProvider.notifier).trigger();
+
+    expect(connection.attempts, [active.profile!.id]);
+    expect(connection.reportedError, false);
+    final prefs = container.read(sharedPreferencesProvider).requireValue;
+    expect(ForegroundProfilesUpdateNotifier.readFailingSince(prefs), isEmpty);
+    final t = container.read(translationsProvider).requireValue;
+    expect(notifications.messages.single, contains(t.pages.profiles.msg.update.bulkSuccess(count: 3)));
+    expect(notifications.messages.single, contains(t.connection.failed));
+  });
+
+  test('Update All skips the aggregate reload when all downloads fail', () async {
+    active.profile = AggregateMode.lowest.profile('All subscriptions', DateTime(2026));
+    container.invalidate(activeProfileProvider);
+    await container.read(activeProfileProvider.future);
+    repo.failures.addAll(repo.profiles.map((profile) => profile.url));
+    await container.read(foregroundProfilesUpdateNotifierProvider.notifier).trigger();
+    expect(connection.attempts, isEmpty);
+    final prefs = container.read(sharedPreferencesProvider).requireValue;
+    expect(ForegroundProfilesUpdateNotifier.readFailingSince(prefs).keys, unorderedEquals(['0', '1', '2']));
   });
 
   test('reconnect errors stay in the bulk result without opening dialogs', () async {
