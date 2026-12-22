@@ -13,6 +13,8 @@ import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/core/router/go_router/helper/active_breakpoint_notifier.dart';
 import 'package:hiddify/core/widget/adaptive_icon.dart';
 import 'package:hiddify/core/widget/adaptive_menu.dart';
+import 'package:hiddify/features/connection/model/connection_status.dart';
+import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/profile/model/aggregate_profile.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
@@ -52,6 +54,12 @@ class ProfileTile extends HookConsumerWidget {
 
     final showActionButton = AggregateMode.fromId(profile.id) == null && (profile is RemoteProfileEntity || !isMain);
 
+    // Bootstrap owns connection startup. Listing profiles must not start it.
+    final connecting =
+        !isMain &&
+        ref.exists(connectionNotifierProvider) &&
+        ref.watch(connectionNotifierProvider.select((status) => status.valueOrNull is Connecting));
+
     void handleTap() {
       if (isMain) {
         if (Breakpoint(context).isMobile()) {
@@ -62,6 +70,10 @@ class ProfileTile extends HookConsumerWidget {
         return;
       }
       if (selectActiveMutation.state.isInProgress) return;
+      // The connection may have started since the last build.
+      if (ref.exists(connectionNotifierProvider) && ref.read(connectionNotifierProvider).valueOrNull is Connecting) {
+        return;
+      }
       selectActiveMutation.setFuture(ref.read(profilesNotifierProvider.notifier).selectActiveProfile(profile.id));
       if (context.canPop()) {
         context.pop();
@@ -102,7 +114,9 @@ class ProfileTile extends HookConsumerWidget {
                 ),
                 if (profile.active) VerticalDivider(width: 1, color: theme.colorScheme.outline) else const Gap(1),
               ],
-              Expanded(child: _body(context, t, theme, subInfo, showActionButton, handleTap, showLinks)),
+              Expanded(
+                child: _body(context, t, theme, subInfo, showActionButton, connecting ? null : handleTap, showLinks),
+              ),
             ],
           ),
         ),
@@ -131,7 +145,7 @@ class ProfileTile extends HookConsumerWidget {
     ThemeData theme,
     SubscriptionInfo? subInfo,
     bool showActionButton,
-    VoidCallback onTap,
+    VoidCallback? onTap,
     bool squareBottom,
   ) {
     return Semantics(
