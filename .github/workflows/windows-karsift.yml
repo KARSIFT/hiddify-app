@@ -10,6 +10,10 @@ on:
         description: 'Optional successful Android artifact run (Android sources must be unchanged)'
         type: string
         default: ''
+      ios-only-intel:
+        description: 'Only test and build the unsigned iOS package, on an Intel macOS runner (never publishes)'
+        type: boolean
+        default: false
   push:
     tags: ['v*-karsift.*']
     branches: ['codex/subscription-pool-notifications', 'codex/karsift-5.9.15']
@@ -18,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-karsift-${{ github.ref }}
+  group: windows-karsift-${{ inputs.ios-only-intel && 'ios-intel-' || '' }}${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
 
 jobs:
@@ -38,6 +42,7 @@ jobs:
       - run: flutter test --no-pub --dart-define=karsift=true test/core/model/karsift_update_test.dart
 
   windows:
+    if: ${{ !inputs.ios-only-intel }}
     needs: test
     runs-on: windows-2022
     timeout-minutes: 60
@@ -99,7 +104,7 @@ jobs:
           retention-days: 14
 
   android:
-    if: inputs.reuse-android-run == ''
+    if: ${{ !inputs.ios-only-intel && inputs.reuse-android-run == '' }}
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -166,12 +171,12 @@ jobs:
 
   apple:
     needs: test
-    runs-on: macos-26
+    runs-on: ${{ inputs.ios-only-intel && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos, ios]
+        platform: ${{ fromJSON(inputs.ios-only-intel && '["ios"]' || '["macos", "ios"]') }}
     steps:
       - uses: actions/checkout@v6
       - uses: subosito/flutter-action@v2.21.0
@@ -230,7 +235,7 @@ jobs:
           retention-days: 14
 
   release:
-    if: always() && needs.windows.result == 'success' && needs.apple.result == 'success' && (needs.android.result == 'success' || (needs.android.result == 'skipped' && inputs.reuse-android-run != '')) && (startsWith(github.ref, 'refs/tags/') || inputs.release-tag != '')
+    if: always() && !inputs.ios-only-intel && needs.windows.result == 'success' && needs.apple.result == 'success' && (needs.android.result == 'success' || (needs.android.result == 'skipped' && inputs.reuse-android-run != '')) && (startsWith(github.ref, 'refs/tags/') || inputs.release-tag != '')
     needs: [windows, android, apple]
     runs-on: ubuntu-latest
     permissions:
