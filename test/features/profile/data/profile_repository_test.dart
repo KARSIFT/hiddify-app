@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -218,6 +219,45 @@ void main() {
       final result = await _Repo(_FakeDataSource(), paths).deleteById(remoteEntry.id, false).run();
       expect(result.isRight(), true);
       expect(paths.directory.listSync().map((f) => f.path), [other.path]);
+    });
+
+    /// A source config with one server.
+    String server(String host) => jsonEncode({
+      'outbounds': [
+        {'type': 'socks', 'tag': 'server', 'server': host, 'server_port': 1080},
+      ],
+    });
+
+    // Android's Quick Settings tile and always-on VPN start the last used file without the app preparing it
+    test("rebuilds only the aggregate config that was there, from the profiles left", () async {
+      final other = remoteEntry.copyWith(id: 'other-id', name: 'other', active: false);
+      final otherContent = server('kept.example');
+      await paths.file(remoteEntry.id).writeAsString(server('deleted.example'));
+      await paths.file(other.id).writeAsString(otherContent);
+      final aggregate = paths.file(AggregateMode.lowest.id);
+      await aggregate.writeAsString(server('deleted.example'));
+
+      // the deleted profile is still listed, as by a stream that has not caught up
+      final source = _FakeDataSource(null, [remoteEntry, other]);
+      final result = await _Repo(source, paths).deleteById(remoteEntry.id, true).run();
+
+      expect(result.isRight(), true);
+      final config = jsonDecode(await aggregate.readAsString()) as Map<String, dynamic>;
+      final outbounds = (config['outbounds'] as List).cast<Map<String, dynamic>>();
+      expect(outbounds.map((o) => o['server']), ['kept.example']);
+      expect(await paths.file(other.id).readAsString(), otherContent);
+      // no config for the mode never used, and no temp file left
+      expect(paths.directory.listSync().map((f) => f.path).toSet(), {aggregate.path, paths.file(other.id).path});
+    });
+
+    test("leaves the aggregate configs deleted when a profile left can not be read", () async {
+      final other = remoteEntry.copyWith(id: 'other-id', name: 'other', active: false);
+      await paths.file(remoteEntry.id).writeAsString(server('deleted.example'));
+      await paths.file(other.id).writeAsString('{not json');
+      await paths.file(AggregateMode.balance.id).writeAsString(server('deleted.example'));
+      final result = await _Repo(_FakeDataSource(null, [other]), paths).deleteById(remoteEntry.id, true).run();
+      expect(result.isRight(), true);
+      expect(paths.directory.listSync().map((f) => f.path), [paths.file(other.id).path]);
     });
 
     test("succeeds when no aggregate config was built", () async {

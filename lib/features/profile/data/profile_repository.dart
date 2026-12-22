@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -7,6 +8,7 @@ import 'package:fpdart/fpdart.dart';
 import 'package:hiddify/core/db/db.dart';
 
 import 'package:hiddify/core/utils/exception_handler.dart';
+import 'package:hiddify/features/profile/data/aggregate_config.dart';
 import 'package:hiddify/features/profile/data/profile_data_mapper.dart';
 import 'package:hiddify/features/profile/data/profile_data_source.dart';
 import 'package:hiddify/features/profile/data/profile_parser.dart';
@@ -126,23 +128,67 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
       try {
         await _profilePathResolver.file(id).delete();
       } finally {
-        await _deleteAggregateConfigs();
+        // One at a time: a rebuild that read its sources before another deletion must not write after it.
+        await (_aggregateRefresh = _aggregateRefresh.then((_) => _refreshAggregateConfigs(id)));
       }
       return unit;
     }, ProfileUnexpectedFailure.new);
   }
 
-  /// Deletes the configs built from all the profiles, which hold the servers of a deleted one too. They are built
-  /// again on the next connect. The profile is already gone here, so a failure is logged, not returned.
-  Future<void> _deleteAggregateConfigs() async {
+  /// The last refresh of the aggregate configs; it never fails.
+  Future<void> _aggregateRefresh = Future.value();
+
+  /// Deletes the configs built from all the profiles, which hold the servers of the deleted one too, and builds
+  /// again the ones that were there: Android's Quick Settings tile and always-on VPN start the last used file
+  /// without the app preparing it. When they can not be built they stay deleted, until the next connect in the app.
+  /// The profile is already gone here, so a failure is logged, not returned.
+  Future<void> _refreshAggregateConfigs(String deletedId) async {
+    final built = <AggregateMode>[];
     for (final mode in AggregateMode.values) {
       try {
         await _profilePathResolver.file(mode.id).delete();
+        built.add(mode);
       } on PathNotFoundException {
         // never built, or already deleted
       } on FileSystemException catch (error, stackTrace) {
+        // still there with the deleted servers, so replacing it matters even more
+        built.add(mode);
         loggy.warning("could not delete the aggregate config [${mode.id}]", error, stackTrace);
       }
+    }
+    if (built.isEmpty) return;
+    try {
+      final content = await _aggregateContent(deletedId);
+      for (final mode in built) {
+        await _writeAggregateConfig(mode, content);
+      }
+    } catch (error, stackTrace) {
+      // only the type: a parse error quotes the config, which holds the servers' credentials
+      loggy.warning("could not rebuild the aggregate configs: ${error.runtimeType}", null, stackTrace);
+    }
+  }
+
+  /// The config of all the saved profiles but [deletedId]. Throws when one can not be read or no server is left.
+  Future<String> _aggregateContent(String deletedId) async {
+    final profiles = (await watchAll().first).getOrElse((failure) => throw failure);
+    final sources = <({String id, String name, Map<String, dynamic> config})>[];
+    for (final profile in profiles) {
+      if (profile.id == deletedId || AggregateMode.fromId(profile.id) != null) continue;
+      final content = await _profilePathResolver.file(profile.id).readAsString();
+      sources.add((id: profile.id, name: profile.name, config: jsonDecode(content) as Map<String, dynamic>));
+    }
+    // the strategy only decides the outbound the app selects after a start, not the config
+    return jsonEncode(aggregateConfig(sources, strategy: 'lowest-delay').config);
+  }
+
+  /// Replaces the config of [mode] in one step, through a temp file no connect that prepares it can be using.
+  Future<void> _writeAggregateConfig(AggregateMode mode, String content) async {
+    final temp = _profilePathResolver.tempFile('${mode.id}.${const Uuid().v4()}');
+    try {
+      await temp.writeAsString(content, flush: true);
+      await temp.rename(_profilePathResolver.file(mode.id).path);
+    } finally {
+      if (await temp.exists()) await temp.delete();
     }
   }
 
