@@ -22,12 +22,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-karsift-${{ inputs.ios-only-intel && 'ios-intel-' || '' }}${{ github.ref }}
+  group: windows-karsift-${{ inputs.ios-only-intel && format('ios-intel-{0}-', github.sha) || '' }}${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      codegen: ${{ steps.pack.outputs.artifact }}
     steps:
       - uses: actions/checkout@v6
       - uses: subosito/flutter-action@v2.21.0
@@ -40,6 +42,23 @@ jobs:
       - run: dart run slang
       - run: flutter test --no-pub
       - run: flutter test --no-pub --dart-define=karsift=true test/core/model/karsift_update_test.dart
+      - name: Pack tested Dart sources for Intel iOS
+        id: pack
+        if: inputs.ios-only-intel
+        run: |
+          set -euo pipefail
+          git ls-files --others -z -- lib test > "$RUNNER_TEMP/generated-files"
+          test -s "$RUNNER_TEMP/generated-files"
+          tar -czf generated-code.tar.gz --null -T "$RUNNER_TEMP/generated-files"
+          echo "artifact=ios-codegen-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v6
+        if: inputs.ios-only-intel
+        with:
+          name: ${{ steps.pack.outputs.artifact }}
+          path: generated-code.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
   windows:
     if: ${{ !inputs.ios-only-intel }}
@@ -214,8 +233,23 @@ jobs:
           curl --fail --location --retry 3 "https://raw.githubusercontent.com/hiddify/hiddify-core/$core_commit/cmd/launcher/main.c" -o "$launcher"
           echo "2e2a46bfa1d48d8bb303ffdebdb381c5eec2c14a5c15ecd1cf2696e598ae6a46  $launcher" | shasum -a 256 --check
       - run: flutter pub get
+      - uses: actions/download-artifact@v7
+        if: inputs.ios-only-intel
+        with:
+          name: ${{ needs.test.outputs.codegen }}
+          path: ${{ runner.temp }}
+      - name: Restore tested Dart sources for Intel iOS
+        if: inputs.ios-only-intel
+        run: |
+          set -euo pipefail
+          tar -xzf "$RUNNER_TEMP/generated-code.tar.gz"
+          test -s lib/features/profile/overview/profiles_notifier.g.dart
+          test -s lib/gen/translations.g.dart
+          test -s lib/gen/fonts.gen.dart
       - run: dart run build_runner build --delete-conflicting-outputs
+        if: ${{ !inputs.ios-only-intel }}
       - run: dart run slang
+        if: ${{ !inputs.ios-only-intel }}
       - name: Build macOS application
         if: matrix.platform == 'macos'
         env:
